@@ -9,6 +9,8 @@ from organista.gdrive_auth import (
 )
 from organista.org_parser import OrgDocument, OrgHeading, parse_org
 from organista.sources import (
+    DriveRootFolder,
+    DriveRootStore,
     GoogleDriveSource,
     ICloudDriveSource,
     OrgFileEntry,
@@ -16,6 +18,8 @@ from organista.sources import (
 )
 
 __all__ = [
+    "DriveRootFolder",
+    "DriveRootStore",
     "GoogleAuthRequiredError",
     "GoogleAuthStore",
     "GoogleDriveSource",

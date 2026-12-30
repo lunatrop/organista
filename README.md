@@ -52,6 +52,14 @@ Organista supports the OAuth 2.0 Authorization Code + PKCE (`S256`) flow directl
 5. In Organista, tap **Google Sign-In** → **Import credentials.json from Files**.
 6. Complete sign-in in the in-app Safari sheet. Tokens (including the refresh token) are saved in Pythonista's `keychain` under service `"organista_gdrive"` and auto-refresh on expiry.
 
+### Selecting Root Directories & Browsing Folders
+
+Once signed in to Google Drive:
+- Tap **Roots** in the top toolbar to browse your Google Drive folders (including **Shared with me** and folder shortcuts).
+- Tap **+ Add This Folder** to pin one or more root directories, or **Use Only This** to open directly inside a single folder.
+- Tap **Done** to save; selections persist in `~/.organista/drive_roots.json`. Use **Clear all (Use My Drive)** inside the picker to reset to `My Drive`.
+- Tap any folder row (`📁 name/`) to browse its subdirectories and `.org` files, and tap **`⬅️ ..`** to move back up.
+
 > **Security note:** `credentials.json`, `gdrive_credentials.json`, `client_secret*.json`, and `.organista/` are listed in `.gitignore` so secrets are never accidentally committed.
 
 ## Running Tests (Remote / Local)

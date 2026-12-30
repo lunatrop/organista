@@ -16,7 +16,13 @@ from organista.gdrive_auth import (
     OAuthClientConfig,
     OAuthTokenSet,
 )
-from organista.sources import GoogleDriveSource, ICloudDriveSource, PickedOrgFilesStore
+from organista.sources import (
+    DriveRootFolder,
+    DriveRootStore,
+    GoogleDriveSource,
+    ICloudDriveSource,
+    PickedOrgFilesStore,
+)
 
 
 def test_icloud_source_lists_and_reads_org_files(tmp_path: Path) -> None:
@@ -61,6 +67,7 @@ def test_google_drive_source_lists_and_reads_with_mock_http() -> None:
     def fake_urlopen(req, timeout=15.0):
         assert req.headers["Authorization"] == "Bearer test-token"
         if "alt=media" in req.full_url:
+            assert "supportsAllDrives=true" in req.full_url
             return io.BytesIO(b"* TODO From Drive\n")
         return io.BytesIO(list_payload)
 
@@ -131,3 +138,105 @@ def test_picked_org_files_store(tmp_path: Path) -> None:
     listed = store.list_org_files()
     assert [e.name for e in listed] == ["tasks.org"]
     assert store.read_org_file(listed[0].identifier) == "* TODO Picked task\n"
+
+
+def test_drive_root_store_roundtrip(tmp_path: Path) -> None:
+    store = DriveRootStore(config_dir=tmp_path)
+    assert store.load_roots() == []
+
+    work = DriveRootFolder(folder_id="f-work", name="Work", path="My Drive / Work")
+    notes = DriveRootFolder(folder_id="f-notes", name="Notes", path="My Drive / Notes")
+    updated_work = DriveRootFolder(folder_id="f-work", name="Work", path="My Drive / Jobs / Work")
+
+    assert store.add_root(work) == [work]
+    assert store.add_root(notes) == [work, notes]
+    assert store.add_root(updated_work) == [updated_work, notes]
+    assert store.load_roots() == [updated_work, notes]
+
+    assert store.remove_root("f-work") == [notes]
+    assert store.load_roots() == [notes]
+
+    assert store.set_single_root(work) == [work]
+    assert store.load_roots() == [work]
+
+    store.clear_roots()
+    assert store.load_roots() == []
+
+
+def test_google_drive_list_subfolders_resolves_shortcuts() -> None:
+    payload = json.dumps(
+        {
+            "files": [
+                {
+                    "id": "folder-b",
+                    "name": "Zeta",
+                    "mimeType": GoogleDriveSource.FOLDER_MIME_TYPE,
+                },
+                {
+                    "id": "shortcut-1",
+                    "name": "Alpha",
+                    "mimeType": GoogleDriveSource.SHORTCUT_MIME_TYPE,
+                    "shortcutDetails": {
+                        "targetId": "target-alpha",
+                        "targetMimeType": GoogleDriveSource.FOLDER_MIME_TYPE,
+                    },
+                },
+                {
+                    "id": "shortcut-file",
+                    "name": "ignored.org",
+                    "mimeType": GoogleDriveSource.SHORTCUT_MIME_TYPE,
+                    "shortcutDetails": {
+                        "targetId": "target-file",
+                        "targetMimeType": "text/plain",
+                    },
+                },
+                {
+                    "id": "file-1",
+                    "name": "todo.org",
+                    "mimeType": "text/plain",
+                },
+            ]
+        }
+    ).encode("utf-8")
+
+    source = GoogleDriveSource(access_token="tok")
+    with patch("urllib.request.urlopen", return_value=io.BytesIO(payload)):
+        folders = source.list_subfolders("root")
+
+    assert [(f.name, f.identifier, f.is_folder) for f in folders] == [
+        ("Alpha", "target-alpha", True),
+        ("Zeta", "folder-b", True),
+    ]
+
+
+def test_google_drive_list_directory_contents_sorts_folders_first() -> None:
+    payload = json.dumps(
+        {
+            "files": [
+                {"id": "file-z", "name": "zebra.org", "mimeType": "text/plain"},
+                {
+                    "id": "dir-b",
+                    "name": "Projects",
+                    "mimeType": GoogleDriveSource.FOLDER_MIME_TYPE,
+                },
+                {"id": "file-a", "name": "agenda.org", "mimeType": "text/plain"},
+                {"id": "file-bad", "name": "readme.txt", "mimeType": "text/plain"},
+                {
+                    "id": "dir-a",
+                    "name": "Archive",
+                    "mimeType": GoogleDriveSource.FOLDER_MIME_TYPE,
+                },
+            ]
+        }
+    ).encode("utf-8")
+
+    source = GoogleDriveSource(access_token="tok")
+    with patch("urllib.request.urlopen", return_value=io.BytesIO(payload)):
+        entries = source.list_directory_contents("root")
+
+    assert [(e.name, e.is_folder) for e in entries] == [
+        ("Archive", True),
+        ("Projects", True),
+        ("agenda.org", False),
+        ("zebra.org", False),
+    ]

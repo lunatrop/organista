@@ -5,6 +5,7 @@ from __future__ import annotations
 import secrets
 import webbrowser
 from pathlib import Path
+from typing import Callable
 
 import ui  # type: ignore[import-not-found]
 
@@ -20,6 +21,8 @@ from organista.gdrive_auth import (
 )
 from organista.org_parser import OrgDocument, parse_org
 from organista.sources import (
+    DriveRootFolder,
+    DriveRootStore,
     GoogleDriveSource,
     ICloudDriveSource,
     OrgFileEntry,
@@ -32,11 +35,14 @@ try:
 except ImportError:  # pragma: no cover
     dialogs = None
 
+NAV_UP_ID = "__nav_up__"
+CLEAR_ROOTS_ID = "__clear_roots__"
+
 GOOGLE_DRIVE_SETUP_GUIDE = """Google Drive Setup Guide
 ========================
 
 Option 1 — Instant (No OAuth Setup)
-  1. Tap 'Pick .org File' above.
+  1. Tap 'Pick File' above.
   2. Choose Google Drive in the iOS Files picker.
   3. Select any .org file to import and read it immediately.
      (Imported files are cached locally for quick access.)
@@ -49,6 +55,7 @@ Option 2 — Full Google Drive Sync (OAuth 2.0)
   4. Download credentials.json to your iPhone (Files / Drive).
   5. Tap 'Google Sign-In' above -> 'Import credentials.json from Files'.
   6. Complete sign-in in the in-app Safari window.
+  7. Tap 'Roots' to pick one or more Google Drive root folders.
 
 Notes:
   • iCloud Drive is temporarily disabled.
@@ -81,13 +88,258 @@ def format_document_summary(doc: OrgDocument) -> str:
     return "\n".join(lines) if lines else doc.raw_text
 
 
-def _make_toolbar_button(title: str, action: object) -> ui.Button:
+def _make_toolbar_button(
+    title: str,
+    action: object,
+    font_size: int = 12,
+    primary: bool = False,
+) -> ui.Button:
     btn = ui.Button(title=title, action=action)
     btn.corner_radius = 6
-    btn.background_color = "#eef3fc"
-    btn.tint_color = "#1a73e8"
-    btn.font = ("<system-bold>", 13)
+    if primary:
+        btn.background_color = "#1a73e8"
+        btn.tint_color = "#ffffff"
+    else:
+        btn.background_color = "#eef3fc"
+        btn.tint_color = "#1a73e8"
+    btn.font = ("<system-bold>", font_size)
     return btn
+
+
+class DriveFolderPickerView(ui.View):
+    """Overlay folder browser to select one or more Google Drive root directories."""
+
+    def __init__(
+        self,
+        gdrive_source: GoogleDriveSource,
+        root_store: DriveRootStore,
+        on_done: Callable[[], None],
+    ) -> None:
+        super().__init__()
+        self.name = "Root Directories"
+        self.background_color = "#ffffff"
+        self.frame = (0, 0, 375, 667)
+
+        self.gdrive_source = gdrive_source
+        self.root_store = root_store
+        self.on_done = on_done
+
+        self.folder_stack: list[tuple[str, str]] = [
+            (GoogleDriveSource.MY_DRIVE_ROOT_ID, "My Drive")
+        ]
+        self.subfolders: list[OrgFileEntry] = []
+        self.selected_roots: list[DriveRootFolder] = self.root_store.load_roots()
+
+        self.add_button = _make_toolbar_button("+ Add This Folder", self._on_add_tapped)
+        self.only_button = _make_toolbar_button("Use Only This", self._on_only_tapped)
+        self.done_button = _make_toolbar_button("Done", self._on_done_tapped, primary=True)
+        self.add_subview(self.add_button)
+        self.add_subview(self.only_button)
+        self.add_subview(self.done_button)
+
+        self.path_label = ui.Label(frame=(12, 50, 351, 22))
+        self.path_label.font = ("<system>", 12)
+        self.path_label.text_color = "#666666"
+        self.path_label.flex = "W"
+        self.add_subview(self.path_label)
+
+        self.table = ui.TableView(frame=(0, 76, 375, 591))
+        self.table.flex = "WH"
+        self.table.data_source = self
+        self.table.delegate = self
+        self.add_subview(self.table)
+
+        self.layout()
+        self._update_action_buttons()
+
+    def layout(self) -> None:
+        """Resize picker toolbar buttons, path label, and folder table."""
+        width = max(self.width, 320)
+        height = max(self.height, 400)
+        pad = 12
+        gap = 8
+        avail = width - (pad * 2) - (gap * 2)
+
+        add_w = int(avail * 0.44)
+        only_w = int(avail * 0.34)
+        done_w = avail - add_w - only_w
+
+        self.add_button.frame = (pad, 10, add_w, 34)
+        self.only_button.frame = (pad + add_w + gap, 10, only_w, 34)
+        self.done_button.frame = (pad + add_w + gap + only_w + gap, 10, done_w, 34)
+
+        self.path_label.frame = (pad, 50, width - (pad * 2), 22)
+        self.table.frame = (0, 76, width, max(height - 76, 120))
+
+    def current_drive_root_folder(self) -> DriveRootFolder | None:
+        """Return the currently browsed folder as a DriveRootFolder, or None if virtual."""
+        cur_id, cur_name = self.folder_stack[-1]
+        if cur_id == GoogleDriveSource.SHARED_WITH_ME_ID:
+            return None
+        path = " / ".join(name for _, name in self.folder_stack)
+        return DriveRootFolder(folder_id=cur_id, name=cur_name, path=path)
+
+    def _update_action_buttons(self) -> None:
+        current = self.current_drive_root_folder()
+        if current is None:
+            self.add_button.enabled = False
+            self.add_button.hidden = True
+            self.only_button.enabled = False
+            self.only_button.hidden = True
+            return
+
+        self.add_button.enabled = True
+        self.add_button.hidden = False
+        self.only_button.enabled = True
+        self.only_button.hidden = False
+
+        selected_ids = {root.folder_id for root in self.selected_roots}
+        if current.folder_id in selected_ids:
+            self.add_button.title = "✓ Remove Folder"
+        else:
+            self.add_button.title = "+ Add This Folder"
+
+    def _breadcrumb_text(self) -> str:
+        return "Browsing: " + " / ".join(name for _, name in self.folder_stack)
+
+    def refresh_subfolders(self) -> None:
+        """Fetch subfolders for the current folder stack top."""
+        self.selected_roots = self.root_store.load_roots()
+        cur_id, _ = self.folder_stack[-1]
+        self.path_label.text = f"Loading {self._breadcrumb_text()}..."
+        self._update_action_buttons()
+        try:
+            self.subfolders = self.gdrive_source.list_subfolders(cur_id)
+            self.path_label.text = self._breadcrumb_text()
+        except Exception as exc:
+            self.subfolders = []
+            self.path_label.text = f"Error loading folder: {exc}"
+        self.table.reload_data()
+
+    def _section0_rows(self) -> list[OrgFileEntry]:
+        rows: list[OrgFileEntry] = []
+        if len(self.folder_stack) > 1:
+            parent_name = self.folder_stack[-2][1]
+            rows.append(
+                OrgFileEntry(
+                    name=f".. (Up to {parent_name})",
+                    identifier=NAV_UP_ID,
+                    source="Navigation",
+                    is_folder=True,
+                )
+            )
+        rows.extend(self.subfolders)
+        if len(self.folder_stack) == 1:
+            rows.append(
+                OrgFileEntry(
+                    name="Shared with me",
+                    identifier=GoogleDriveSource.SHARED_WITH_ME_ID,
+                    source=self.gdrive_source.name,
+                    modified_time="Folders shared with your account",
+                    is_folder=True,
+                )
+            )
+        return rows
+
+    def _finish(self) -> None:
+        self.on_done()
+
+    @ui.in_background
+    def _on_add_tapped(self, sender: object) -> None:
+        current = self.current_drive_root_folder()
+        if current is None:
+            return
+        selected_ids = {root.folder_id for root in self.selected_roots}
+        if current.folder_id in selected_ids:
+            self.selected_roots = self.root_store.remove_root(current.folder_id)
+        else:
+            self.selected_roots = self.root_store.add_root(current)
+        self._update_action_buttons()
+        self.table.reload_data()
+
+    @ui.in_background
+    def _on_only_tapped(self, sender: object) -> None:
+        current = self.current_drive_root_folder()
+        if current is None:
+            return
+        self.selected_roots = self.root_store.set_single_root(current)
+        self._finish()
+
+    @ui.in_background
+    def _on_done_tapped(self, sender: object) -> None:
+        self._finish()
+
+    def tableview_number_of_sections(self, tableview: ui.TableView) -> int:
+        return 2
+
+    def tableview_title_for_header(self, tableview: ui.TableView, section: int) -> str:
+        if section == 0:
+            return "Browse Google Drive Folders"
+        return f"Selected Root Directories ({len(self.selected_roots)})"
+
+    def tableview_number_of_rows(self, tableview: ui.TableView, section: int) -> int:
+        if section == 0:
+            return len(self._section0_rows())
+        return len(self.selected_roots) + 1 if self.selected_roots else 1
+
+    def tableview_cell_for_row(
+        self, tableview: ui.TableView, section: int, row: int
+    ) -> ui.TableViewCell:
+        cell = ui.TableViewCell("subtitle")
+        if section == 0:
+            entry = self._section0_rows()[row]
+            if entry.identifier == NAV_UP_ID:
+                cell.text_label.text = f"⬅️ {entry.name}"
+                cell.detail_text_label.text = "Parent directory"
+            elif entry.identifier == GoogleDriveSource.SHARED_WITH_ME_ID:
+                cell.text_label.text = f"👥 {entry.name}/"
+                cell.detail_text_label.text = entry.modified_time or "Shared folders"
+                cell.accessory_type = "disclosure_indicator"
+            else:
+                cell.text_label.text = f"📁 {entry.name}/"
+                cell.detail_text_label.text = "Tap to open subfolder"
+                cell.accessory_type = "disclosure_indicator"
+            return cell
+
+        if not self.selected_roots:
+            cell.text_label.text = "My Drive (default)"
+            cell.detail_text_label.text = "Tap '+ Add This Folder' or 'Use Only This' above"
+        elif row < len(self.selected_roots):
+            root = self.selected_roots[row]
+            cell.text_label.text = f"★ {root.name}"
+            cell.detail_text_label.text = f"{root.path}  (tap to remove)"
+        else:
+            cell.text_label.text = "Clear all (Use My Drive)"
+            cell.detail_text_label.text = "Reset to default root"
+        return cell
+
+    @ui.in_background
+    def tableview_did_select(self, tableview: ui.TableView, section: int, row: int) -> None:
+        if section == 0:
+            rows = self._section0_rows()
+            if row < 0 or row >= len(rows):
+                return
+            entry = rows[row]
+            if entry.identifier == NAV_UP_ID:
+                if len(self.folder_stack) > 1:
+                    self.folder_stack.pop()
+                self.refresh_subfolders()
+            else:
+                self.folder_stack.append((entry.identifier, entry.name))
+                self.refresh_subfolders()
+            return
+
+        if not self.selected_roots:
+            return
+        if row < len(self.selected_roots):
+            self.selected_roots = self.root_store.remove_root(
+                self.selected_roots[row].folder_id
+            )
+        else:
+            self.root_store.clear_roots()
+            self.selected_roots = []
+        self._update_action_buttons()
+        self.table.reload_data()
 
 
 class OrganistaView(ui.View):
@@ -97,6 +349,7 @@ class OrganistaView(ui.View):
         self,
         gdrive_source: GoogleDriveSource | None = None,
         picked_store: PickedOrgFilesStore | None = None,
+        root_store: DriveRootStore | None = None,
         enable_icloud: bool = False,
         icloud_source: OrgSource | None = None,
     ) -> None:
@@ -109,12 +362,19 @@ class OrganistaView(ui.View):
         self.icloud_source = (icloud_source or ICloudDriveSource()) if enable_icloud else None
         self.gdrive_source = gdrive_source or GoogleDriveSource()
         self.picked_store = picked_store or PickedOrgFilesStore()
+        self.root_store = root_store or DriveRootStore(
+            config_dir=self.gdrive_source.auth_store.config_dir
+        )
         self.entries: list[OrgFileEntry] = []
+        self.nav_stack: list[tuple[str | None, str]] = []
+        self.active_picker: DriveFolderPickerView | None = None
 
         self.auth_button = _make_toolbar_button("Google Sign-In", self._on_auth_tapped)
-        self.pick_button = _make_toolbar_button("Pick .org File", self._on_pick_file_tapped)
+        self.roots_button = _make_toolbar_button("Roots", self._on_roots_tapped)
+        self.pick_button = _make_toolbar_button("Pick File", self._on_pick_file_tapped)
         self.refresh_button = _make_toolbar_button("Refresh", self._on_refresh_tapped)
         self.add_subview(self.auth_button)
+        self.add_subview(self.roots_button)
         self.add_subview(self.pick_button)
         self.add_subview(self.refresh_button)
 
@@ -138,6 +398,7 @@ class OrganistaView(ui.View):
         self.add_subview(self.detail_text)
 
         self.layout()
+        self.reset_navigation_to_roots()
         self.refresh_files()
 
     def layout(self) -> None:
@@ -145,16 +406,22 @@ class OrganistaView(ui.View):
         width = max(self.width, 320)
         height = max(self.height, 400)
         pad = 12
-        gap = 8
-        avail = width - (pad * 2) - (gap * 2)
+        gap = 6
+        avail = width - (pad * 2) - (gap * 3)
 
-        auth_w = int(avail * 0.42)
-        pick_w = int(avail * 0.36)
-        refresh_w = avail - auth_w - pick_w
+        auth_w = int(avail * 0.32)
+        roots_w = int(avail * 0.22)
+        pick_w = int(avail * 0.24)
+        refresh_w = avail - auth_w - roots_w - pick_w
 
-        self.auth_button.frame = (pad, 10, auth_w, 34)
-        self.pick_button.frame = (pad + auth_w + gap, 10, pick_w, 34)
-        self.refresh_button.frame = (pad + auth_w + gap + pick_w + gap, 10, refresh_w, 34)
+        x = pad
+        self.auth_button.frame = (x, 10, auth_w, 34)
+        x += auth_w + gap
+        self.roots_button.frame = (x, 10, roots_w, 34)
+        x += roots_w + gap
+        self.pick_button.frame = (x, 10, pick_w, 34)
+        x += pick_w + gap
+        self.refresh_button.frame = (x, 10, refresh_w, 34)
 
         self.status_label.frame = (pad, 50, width - (pad * 2), 22)
 
@@ -164,6 +431,19 @@ class OrganistaView(ui.View):
         self.table.frame = (0, body_top, width, table_h)
         detail_top = body_top + table_h + 4
         self.detail_text.frame = (0, detail_top, width, max(height - detail_top, 80))
+
+        if self.active_picker is not None:
+            self.active_picker.frame = self.bounds
+
+    def reset_navigation_to_roots(self) -> None:
+        """Reset directory navigation stack according to configured Google Drive roots."""
+        roots = self.root_store.load_roots()
+        if len(roots) == 0:
+            self.nav_stack = [(GoogleDriveSource.MY_DRIVE_ROOT_ID, "My Drive")]
+        elif len(roots) == 1:
+            self.nav_stack = [(roots[0].folder_id, roots[0].path or roots[0].name)]
+        else:
+            self.nav_stack = [(None, f"Root Directories ({len(roots)})")]
 
     def _notify(self, message: str, icon: str = "success") -> None:
         if dialogs is not None and hasattr(dialogs, "hud_alert"):
@@ -186,25 +466,61 @@ class OrganistaView(ui.View):
             self.detail_text.text = f"Failed to read {entry.name}:\n{exc}"
 
     def refresh_files(self) -> None:
-        """Reload picked files and, when authenticated, Google Drive API files."""
+        """Reload current Google Drive directory and top-level picked files."""
         picked_entries = self.picked_store.list_org_files()
         is_auth = self.gdrive_source.is_authenticated
         self.auth_button.title = "Google Account" if is_auth else "Google Sign-In"
 
         if is_auth:
+            if not self.nav_stack:
+                self.reset_navigation_to_roots()
+            current_folder_id, current_label = self.nav_stack[-1]
+            nav_entries: list[OrgFileEntry] = []
+            if len(self.nav_stack) > 1:
+                parent_label = self.nav_stack[-2][1]
+                nav_entries.append(
+                    OrgFileEntry(
+                        name="..",
+                        identifier=NAV_UP_ID,
+                        source="Navigation",
+                        modified_time=f"Back to {parent_label}",
+                        is_folder=True,
+                    )
+                )
+
             try:
-                drive_entries = self.gdrive_source.list_org_files()
-                self.entries = drive_entries + picked_entries
-                if picked_entries:
-                    self.status_label.text = (
-                        f"Google Drive: {len(drive_entries)} API file(s), "
-                        f"{len(picked_entries)} picked"
+                if current_folder_id is None:
+                    roots = self.root_store.load_roots()
+                    drive_entries = [
+                        OrgFileEntry(
+                            name=root.name,
+                            identifier=root.folder_id,
+                            source=self.gdrive_source.name,
+                            modified_time=root.path,
+                            is_folder=True,
+                        )
+                        for root in roots
+                    ]
+                else:
+                    drive_entries = self.gdrive_source.list_directory_contents(current_folder_id)
+
+                visible_picked = picked_entries if len(self.nav_stack) == 1 else []
+                self.entries = nav_entries + drive_entries + visible_picked
+
+                folder_count = sum(1 for item in drive_entries if item.is_folder)
+                file_count = sum(1 for item in drive_entries if not item.is_folder)
+                status = f"{current_label}: {folder_count} folder(s), {file_count} .org file(s)"
+                if visible_picked:
+                    status += f", {len(visible_picked)} picked"
+                self.status_label.text = status
+
+                if not drive_entries and not visible_picked:
+                    self.detail_text.text = (
+                        f"No subfolders or .org files in '{current_label}'.\n"
+                        "Tap 'Roots' above to choose a different Google Drive root directory."
                     )
                 else:
-                    self.status_label.text = f"Google Drive: {len(drive_entries)} .org file(s)"
-                self.detail_text.text = (
-                    "" if self.entries else "No .org files found in Google Drive."
-                )
+                    self.detail_text.text = ""
             except GoogleAuthRequiredError as exc:
                 self.entries = picked_entries
                 self.status_label.text = "Google Drive: session expired or error"
@@ -224,6 +540,40 @@ class OrganistaView(ui.View):
             self.detail_text.text = GOOGLE_DRIVE_SETUP_GUIDE
 
         self.table.reload_data()
+
+    def _on_picker_done(self) -> None:
+        if self.active_picker is not None:
+            self.remove_subview(self.active_picker)
+            self.active_picker = None
+        self.reset_navigation_to_roots()
+        self.refresh_files()
+
+    @ui.in_background
+    def _on_roots_tapped(self, sender: object) -> None:
+        if not self.gdrive_source.is_authenticated:
+            self.detail_text.text = (
+                "Sign in to Google Drive first to browse and pick Google Drive "
+                "root directories.\n\n" + GOOGLE_DRIVE_SETUP_GUIDE
+            )
+            self._notify("Sign in first", "error")
+            return
+
+        if self.active_picker is not None:
+            self.remove_subview(self.active_picker)
+            self.active_picker = None
+
+        picker = DriveFolderPickerView(
+            gdrive_source=self.gdrive_source,
+            root_store=self.root_store,
+            on_done=self._on_picker_done,
+        )
+        picker.frame = self.bounds
+        picker.flex = "WH"
+        self.active_picker = picker
+        self.add_subview(picker)
+        if hasattr(picker, "bring_to_front"):
+            picker.bring_to_front()
+        picker.refresh_subfolders()
 
     @ui.in_background
     def _on_refresh_tapped(self, sender: object) -> None:
@@ -254,6 +604,7 @@ class OrganistaView(ui.View):
             host_view=self,
         )
         self._notify("Connected to Google Drive")
+        self.reset_navigation_to_roots()
         self.refresh_files()
 
     def _run_external_safari_oauth(self, config: OAuthClientConfig) -> None:
@@ -289,6 +640,7 @@ class OrganistaView(ui.View):
         )
         self.gdrive_source.auth_store.save_tokens(tokens)
         self._notify("Connected to Google Drive")
+        self.reset_navigation_to_roots()
         self.refresh_files()
 
     @ui.in_background
@@ -362,10 +714,12 @@ class OrganistaView(ui.View):
                     return
                 auth_store.save_tokens(OAuthTokenSet(access_token=token.strip()))
                 self._notify("Access token saved")
+                self.reset_navigation_to_roots()
                 self.refresh_files()
             elif choice == "Sign Out (Clear Saved Token)":
                 auth_store.clear_tokens()
                 self._notify("Signed out")
+                self.reset_navigation_to_roots()
                 self.refresh_files()
         except Exception as exc:
             self.status_label.text = "Google Drive: OAuth error"
@@ -380,12 +734,36 @@ class OrganistaView(ui.View):
     ) -> ui.TableViewCell:
         cell = ui.TableViewCell("subtitle")
         entry = self.entries[row]
-        cell.text_label.text = entry.name
-        cell.detail_text_label.text = entry.modified_time or entry.source
+        if entry.identifier == NAV_UP_ID:
+            cell.text_label.text = "⬅️ .."
+            cell.detail_text_label.text = entry.modified_time or "Parent directory"
+        elif entry.is_folder:
+            cell.text_label.text = f"📁 {entry.name}/"
+            cell.detail_text_label.text = entry.modified_time or "Google Drive Folder"
+            cell.accessory_type = "disclosure_indicator"
+        else:
+            cell.text_label.text = entry.name
+            cell.detail_text_label.text = entry.modified_time or entry.source
         return cell
 
+    @ui.in_background
     def tableview_did_select(self, tableview: ui.TableView, section: int, row: int) -> None:
-        self._show_entry(self.entries[row])
+        entry = self.entries[row]
+        if entry.identifier == NAV_UP_ID:
+            if len(self.nav_stack) > 1:
+                self.nav_stack.pop()
+            self.refresh_files()
+        elif entry.is_folder:
+            cur_id, cur_label = self.nav_stack[-1]
+            if cur_id is None:
+                next_label = entry.modified_time or entry.name
+            else:
+                next_label = f"{cur_label} / {entry.name}"
+            self.nav_stack.append((entry.identifier, next_label))
+            self.status_label.text = f"Opening {entry.name}..."
+            self.refresh_files()
+        else:
+            self._show_entry(entry)
 
 
 def launch() -> OrganistaView:

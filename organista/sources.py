@@ -22,12 +22,105 @@ from organista.gdrive_auth import (
 
 @dataclass(frozen=True)
 class OrgFileEntry:
-    """Metadata for a discovered .org file."""
+    """Metadata for a discovered .org file or directory."""
 
     name: str
     identifier: str
     source: str
     modified_time: str | None = None
+    is_folder: bool = False
+
+
+@dataclass(frozen=True)
+class DriveRootFolder:
+    """A Google Drive directory selected as an Organista root."""
+
+    folder_id: str
+    name: str
+    path: str = ""
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "folder_id": self.folder_id,
+            "name": self.name,
+            "path": self.path or self.name,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, object]) -> DriveRootFolder:
+        folder_id = str(data.get("folder_id", "")).strip()
+        name = str(data.get("name", "")).strip()
+        if not folder_id or not name:
+            raise ValueError("DriveRootFolder requires non-empty 'folder_id' and 'name'.")
+        raw_path = str(data.get("path", "")).strip()
+        return cls(folder_id=folder_id, name=name, path=raw_path or name)
+
+
+class DriveRootStore:
+    """Persists selected Google Drive root directories in drive_roots.json."""
+
+    def __init__(self, config_dir: str | Path | None = None) -> None:
+        if config_dir is not None:
+            self.config_dir = Path(os.path.expanduser(str(config_dir)))
+        else:
+            self.config_dir = Path(os.path.expanduser("~/.organista"))
+
+    @property
+    def roots_file(self) -> Path:
+        return self.config_dir / "drive_roots.json"
+
+    def load_roots(self) -> list[DriveRootFolder]:
+        if not self.roots_file.exists():
+            return []
+        try:
+            payload = json.loads(self.roots_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return []
+        if not isinstance(payload, dict):
+            return []
+        raw_roots = payload.get("roots")
+        if not isinstance(raw_roots, list):
+            return []
+        roots: list[DriveRootFolder] = []
+        for item in raw_roots:
+            if isinstance(item, dict):
+                try:
+                    roots.append(DriveRootFolder.from_dict(item))
+                except ValueError:
+                    continue
+        return roots
+
+    def save_roots(self, roots: list[DriveRootFolder]) -> None:
+        self.config_dir.mkdir(parents=True, exist_ok=True)
+        payload = {"roots": [root.to_dict() for root in roots]}
+        self.roots_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    def add_root(self, folder: DriveRootFolder) -> list[DriveRootFolder]:
+        roots = self.load_roots()
+        updated: list[DriveRootFolder] = []
+        replaced = False
+        for existing in roots:
+            if existing.folder_id == folder.folder_id:
+                updated.append(folder)
+                replaced = True
+            else:
+                updated.append(existing)
+        if not replaced:
+            updated.append(folder)
+        self.save_roots(updated)
+        return updated
+
+    def set_single_root(self, folder: DriveRootFolder) -> list[DriveRootFolder]:
+        self.save_roots([folder])
+        return [folder]
+
+    def remove_root(self, folder_id: str) -> list[DriveRootFolder]:
+        updated = [root for root in self.load_roots() if root.folder_id != folder_id]
+        self.save_roots(updated)
+        return updated
+
+    def clear_roots(self) -> None:
+        self.save_roots([])
 
 
 class OrgSource(Protocol):
@@ -143,6 +236,10 @@ class GoogleDriveSource:
 
     name = "Google Drive"
     DRIVE_API_BASE = "https://www.googleapis.com/drive/v3/files"
+    FOLDER_MIME_TYPE = "application/vnd.google-apps.folder"
+    SHORTCUT_MIME_TYPE = "application/vnd.google-apps.shortcut"
+    MY_DRIVE_ROOT_ID = "root"
+    SHARED_WITH_ME_ID = "__shared_with_me__"
 
     def __init__(
         self,
@@ -155,6 +252,10 @@ class GoogleDriveSource:
         self.folder_id = folder_id
         self.timeout = timeout
         self.auth_store = auth_store or GoogleAuthStore()
+
+    @staticmethod
+    def _escape_query_value(value: str) -> str:
+        return value.replace("\\", "\\\\").replace("'", "\\'")
 
     @property
     def is_authenticated(self) -> bool:
@@ -235,6 +336,130 @@ class GoogleDriveSource:
             detail = exc.read().decode("utf-8", errors="replace")
             raise RuntimeError(f"Google Drive API error {exc.code}: {detail}") from exc
 
+    def _list_files_paginated(
+        self,
+        query: str,
+        fields: str = "files(id,name,mimeType,modifiedTime,shortcutDetails)",
+        max_pages: int = 5,
+    ) -> list[dict[str, object]]:
+        items: list[dict[str, object]] = []
+        page_token: str | None = None
+        for _ in range(max_pages):
+            param_map = {
+                "q": query,
+                "fields": f"nextPageToken,{fields}",
+                "pageSize": "100",
+                "supportsAllDrives": "true",
+                "includeItemsFromAllDrives": "true",
+            }
+            if page_token:
+                param_map["pageToken"] = page_token
+            params = urllib.parse.urlencode(param_map)
+            payload = json.loads(self._request(f"{self.DRIVE_API_BASE}?{params}").decode("utf-8"))
+            batch = payload.get("files", [])
+            if isinstance(batch, list):
+                items.extend(item for item in batch if isinstance(item, dict))
+            next_token = payload.get("nextPageToken")
+            if not next_token:
+                break
+            page_token = str(next_token)
+        return items
+
+    def _resolve_drive_item(
+        self, item: dict[str, object]
+    ) -> tuple[str, str, str, str | None] | None:
+        item_id = item.get("id")
+        name = item.get("name")
+        mime = str(item.get("mimeType", ""))
+        mtime_raw = item.get("modifiedTime")
+        if mime == self.SHORTCUT_MIME_TYPE:
+            shortcut = item.get("shortcutDetails")
+            if isinstance(shortcut, dict) and shortcut.get("targetId"):
+                item_id = shortcut["targetId"]
+                mime = str(shortcut.get("targetMimeType", ""))
+        if not item_id or not name:
+            return None
+        mtime = str(mtime_raw) if mtime_raw else None
+        return (str(item_id), str(name), mime, mtime)
+
+    def list_subfolders(self, parent_id: str = "root") -> list[OrgFileEntry]:
+        """List direct subfolders (and folder shortcuts) inside parent_id."""
+        if parent_id == self.SHARED_WITH_ME_ID:
+            query = f"trashed = false and sharedWithMe = true and mimeType = '{self.FOLDER_MIME_TYPE}'"
+        else:
+            escaped = self._escape_query_value(parent_id)
+            query = (
+                f"trashed = false and '{escaped}' in parents "
+                f"and (mimeType = '{self.FOLDER_MIME_TYPE}' "
+                f"or mimeType = '{self.SHORTCUT_MIME_TYPE}')"
+            )
+        raw_items = self._list_files_paginated(query)
+        folders: list[OrgFileEntry] = []
+        for item in raw_items:
+            resolved = self._resolve_drive_item(item)
+            if resolved is None:
+                continue
+            item_id, name, mime, mtime = resolved
+            if mime == self.FOLDER_MIME_TYPE:
+                folders.append(
+                    OrgFileEntry(
+                        name=name,
+                        identifier=item_id,
+                        source=self.name,
+                        modified_time=mtime,
+                        is_folder=True,
+                    )
+                )
+        folders.sort(key=lambda entry: entry.name.lower())
+        return folders
+
+    def list_directory_contents(self, folder_id: str = "root") -> list[OrgFileEntry]:
+        """List subfolders (first) and .org files inside folder_id."""
+        if folder_id == self.SHARED_WITH_ME_ID:
+            query = (
+                f"trashed = false and sharedWithMe = true "
+                f"and (mimeType = '{self.FOLDER_MIME_TYPE}' or name contains '.org')"
+            )
+        else:
+            escaped = self._escape_query_value(folder_id)
+            query = (
+                f"trashed = false and '{escaped}' in parents "
+                f"and (mimeType = '{self.FOLDER_MIME_TYPE}' "
+                f"or mimeType = '{self.SHORTCUT_MIME_TYPE}' "
+                f"or name contains '.org')"
+            )
+        raw_items = self._list_files_paginated(query)
+        folders: list[OrgFileEntry] = []
+        org_files: list[OrgFileEntry] = []
+        for item in raw_items:
+            resolved = self._resolve_drive_item(item)
+            if resolved is None:
+                continue
+            item_id, name, mime, mtime = resolved
+            if mime == self.FOLDER_MIME_TYPE:
+                folders.append(
+                    OrgFileEntry(
+                        name=name,
+                        identifier=item_id,
+                        source=self.name,
+                        modified_time=mtime,
+                        is_folder=True,
+                    )
+                )
+            elif name.lower().endswith(".org"):
+                org_files.append(
+                    OrgFileEntry(
+                        name=name,
+                        identifier=item_id,
+                        source=self.name,
+                        modified_time=mtime,
+                        is_folder=False,
+                    )
+                )
+        folders.sort(key=lambda entry: entry.name.lower())
+        org_files.sort(key=lambda entry: entry.name.lower())
+        return folders + org_files
+
     def list_org_files(self) -> list[OrgFileEntry]:
         q_parts = ["trashed = false", "name contains '.org'"]
         if self.folder_id:
@@ -261,5 +486,8 @@ class GoogleDriveSource:
         ]
 
     def read_org_file(self, identifier: str) -> str:
-        url = f"{self.DRIVE_API_BASE}/{urllib.parse.quote(identifier)}?alt=media"
+        url = (
+            f"{self.DRIVE_API_BASE}/{urllib.parse.quote(identifier)}"
+            "?alt=media&supportsAllDrives=true"
+        )
         return self._request(url).decode("utf-8")

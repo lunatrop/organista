@@ -26,8 +26,19 @@ class View:
     def height(self) -> float:
         return self.frame[3]
 
+    @property
+    def bounds(self) -> tuple[float, float, float, float]:
+        return (0, 0, self.width, self.height)
+
     def add_subview(self, view: View) -> None:
         self.subviews.append(view)
+
+    def remove_subview(self, view: View) -> None:
+        if view in self.subviews:
+            self.subviews.remove(view)
+
+    def bring_to_front(self) -> None:
+        pass
 
     def present(self, style: str = "default") -> None:
         pass
@@ -66,6 +77,7 @@ class TableViewCell:
         self.style = style
         self.text_label = _LabelProxy()
         self.detail_text_label = _LabelProxy()
+        self.accessory_type: str = "none"
 
 
 class TableView(View):
