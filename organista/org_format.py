@@ -11,6 +11,12 @@ from datetime import date, timedelta
 from pathlib import Path
 from typing import Callable
 
+from organista.org_latex import (
+    IS_MATH_ENV,
+    render_math_block,
+    resolve_latex_mode,
+    stash_inline_latex,
+)
 from organista.org_parser import OrgDocument, OrgHeading
 
 # --- Patterns ---
@@ -36,6 +42,7 @@ _DRAWER_START_RE = re.compile(r"^[ \t]*:([A-Za-z0-9_-]+):[ \t]*$")
 _DRAWER_END_RE = re.compile(r"^[ \t]*:END:[ \t]*$", re.IGNORECASE)
 _PROP_LINE_RE = re.compile(r"^[ \t]*:([A-Za-z0-9_+-]+):[ \t]*(.*?)[ \t]*$")
 _BEGIN_BLOCK_RE = re.compile(r"^[ \t]*#\+BEGIN_(\w+)(?:[ \t]+(.*))?$", re.IGNORECASE)
+_BEGIN_LATEX_ENV_RE = re.compile(r"^[ \t]*\\begin\{([A-Za-z]+\*?)\}")
 _TABLE_LINE_RE = re.compile(r"^[ \t]*\|")
 _TABLE_SEP_RE = re.compile(r"^[ \t]*\|[-+]+(?:[-+:|]*[-+])?\|[ \t]*$")
 _LIST_ITEM_RE = re.compile(r"^([ \t]*)(?:([-+*])|(\d+[.)]))[ \t]+(.*)$")
@@ -361,19 +368,47 @@ def _highlight_html_fragment(fragment: str, pattern: re.Pattern[str] | None) -> 
     return "".join(result)
 
 
-def _format_inline(text: str, highlight_re: re.Pattern[str] | None = None) -> str:
-    """Format Org inline links, code, timestamps, cookies, and emphasis safely to HTML."""
+def _format_inline(
+    text: str,
+    highlight_re: re.Pattern[str] | None = None,
+    latex_mode: str = "mathml",
+) -> str:
+    """Format Org inline links, LaTeX math, code, timestamps, cookies, and emphasis to HTML."""
     sanitized = text.replace("\x00", "")
     tokens: list[str] = []
+    math_tokens: list[str] = []
 
     def _stash(markup: str) -> str:
         idx = len(tokens)
         tokens.append(markup)
         return f"\x00ORGTOK{idx}\x00"
 
+    def _stash_math(markup: str) -> str:
+        idx = len(math_tokens)
+        math_tokens.append(markup)
+        return f"\x00ORGMATH{idx}\x00"
+
     def _replace_bracket_link(match: re.Match[str]) -> str:
         target = match.group(1).strip()
-        label = (match.group(2) or target).strip()
+        raw_label = match.group(2)
+        if raw_label is not None and latex_mode != "off":
+            formatted_label = _format_inline(
+                raw_label.strip(),
+                highlight_re=highlight_re,
+                latex_mode=latex_mode,
+            )
+            if target.lower().startswith(_EXTERNAL_SCHEMES):
+                esc_url = html.escape(target, quote=True)
+                return _stash_math(
+                    f'<a class="org-link" href="{esc_url}" onclick="event.stopPropagation();">'
+                    f"{formatted_label}</a>"
+                )
+            esc_target = html.escape(target, quote=True)
+            return _stash_math(
+                f'<span class="org-internal-link" title="{esc_target}">{formatted_label}</span>'
+            )
+
+        label = (raw_label or target).strip()
         esc_label = html.escape(label, quote=False)
         if target.lower().startswith(_EXTERNAL_SCHEMES):
             esc_url = html.escape(target, quote=True)
@@ -423,11 +458,17 @@ def _format_inline(text: str, highlight_re: re.Pattern[str] | None = None) -> st
         cls = "org-cookie org-cookie-done" if pct >= 100 else "org-cookie"
         return _stash(f'<span class="{cls}">{html.escape(match.group(0), quote=False)}</span>')
 
-    # Protect links, code, timestamps, and cookies before running emphasis rules.
+    # Protect links and code/verbatim spans before math, and math before emphasis rules.
     working = _BRACKET_LINK_RE.sub(_replace_bracket_link, sanitized)
     working = _BARE_URL_RE.sub(_replace_bare_url, working)
     working = _CODE_SPAN_RE.sub(_replace_code, working)
     working = _VERB_SPAN_RE.sub(_replace_verbatim, working)
+    working = stash_inline_latex(
+        working,
+        latex_mode=latex_mode,
+        highlight_re=highlight_re,
+        stash_math=_stash_math,
+    )
     working = _ACTIVE_TS_RE.sub(_replace_active_ts, working)
     working = _INACTIVE_TS_RE.sub(_replace_inactive_ts, working)
     working = _COOKIE_FRAC_RE.sub(_replace_cookie_frac, working)
@@ -445,13 +486,23 @@ def _format_inline(text: str, highlight_re: re.Pattern[str] | None = None) -> st
     for idx, markup in enumerate(tokens):
         escaped = escaped.replace(f"\x00ORGTOK{idx}\x00", markup)
 
-    return _highlight_html_fragment(escaped, highlight_re)
+    highlighted = _highlight_html_fragment(escaped, highlight_re)
+
+    # Restore MathML / math spans after text-node highlighting so <mark> never enters <math>.
+    for idx, markup in enumerate(math_tokens):
+        highlighted = highlighted.replace(f"\x00ORGMATH{idx}\x00", markup)
+
+    return highlighted
 
 
 # --- Body block renderer ---
 
 
-def _render_table(rows: list[str], highlight_re: re.Pattern[str] | None) -> str:
+def _render_table(
+    rows: list[str],
+    highlight_re: re.Pattern[str] | None,
+    latex_mode: str = "mathml",
+) -> str:
     parsed_rows: list[list[str] | None] = []
     for line in rows:
         if _TABLE_SEP_RE.match(line):
@@ -489,7 +540,8 @@ def _render_table(rows: list[str], highlight_re: re.Pattern[str] | None) -> str:
         parts.append("<thead>")
         for row in header_rows:
             cells_html = "".join(
-                f"<th>{_format_inline(cell, highlight_re)}</th>" for cell in row
+                f"<th>{_format_inline(cell, highlight_re, latex_mode=latex_mode)}</th>"
+                for cell in row
             )
             parts.append(f"<tr>{cells_html}</tr>")
         parts.append("</thead>")
@@ -499,14 +551,20 @@ def _render_table(rows: list[str], highlight_re: re.Pattern[str] | None) -> str:
             cells_out: list[str] = []
             for cell in row:
                 cls = ' class="num"' if _NUMBER_RE.match(cell) else ""
-                cells_out.append(f"<td{cls}>{_format_inline(cell, highlight_re)}</td>")
+                cells_out.append(
+                    f"<td{cls}>{_format_inline(cell, highlight_re, latex_mode=latex_mode)}</td>"
+                )
             parts.append(f"<tr>{''.join(cells_out)}</tr>")
         parts.append("</tbody>")
     parts.append("</table></div>")
     return "".join(parts)
 
 
-def _render_list_block(lines: list[str], highlight_re: re.Pattern[str] | None) -> str:
+def _render_list_block(
+    lines: list[str],
+    highlight_re: re.Pattern[str] | None,
+    latex_mode: str = "mathml",
+) -> str:
     """Render nested Org unordered, ordered, checkbox, and description lists."""
     html_parts: list[str] = []
     stack: list[tuple[int, str]] = []  # (indent_len, tag_name)
@@ -556,20 +614,22 @@ def _render_list_block(lines: list[str], highlight_re: re.Pattern[str] | None) -
             else:
                 badge = '<span class="org-cb">☐</span>'
                 item_cls = ' class="org-li-cb"'
-            body_html = f"{badge} {_format_inline(rest, highlight_re)}"
+            body_html = f"{badge} {_format_inline(rest, highlight_re, latex_mode=latex_mode)}"
             html_parts.append(f"<li{item_cls}>{body_html}")
         else:
             desc_match = _DESC_TERM_RE.match(content)
             if bullet and desc_match and desc_match.group(1).strip():
                 term, desc = desc_match.groups()
-                term_html = _format_inline(term.strip(), highlight_re)
-                desc_html = _format_inline(desc or "", highlight_re)
+                term_html = _format_inline(term.strip(), highlight_re, latex_mode=latex_mode)
+                desc_html = _format_inline(desc or "", highlight_re, latex_mode=latex_mode)
                 html_parts.append(
                     f'<li><span class="org-desc-term">{term_html}</span>'
                     f'{(" " + desc_html) if desc_html else ""}'
                 )
             else:
-                html_parts.append(f"<li>{_format_inline(content, highlight_re)}")
+                html_parts.append(
+                    f"<li>{_format_inline(content, highlight_re, latex_mode=latex_mode)}"
+                )
 
     while stack:
         _ind, tag = stack.pop()
@@ -578,7 +638,12 @@ def _render_list_block(lines: list[str], highlight_re: re.Pattern[str] | None) -
     return "".join(html_parts)
 
 
-def _render_drawer(name: str, body_lines: list[str], highlight_re: re.Pattern[str] | None) -> str:
+def _render_drawer(
+    name: str,
+    body_lines: list[str],
+    highlight_re: re.Pattern[str] | None,
+    latex_mode: str = "mathml",
+) -> str:
     upper = name.upper()
     if upper == "PROPERTIES":
         rows_html: list[str] = []
@@ -588,15 +653,18 @@ def _render_drawer(name: str, body_lines: list[str], highlight_re: re.Pattern[st
                 key, val = prop_match.groups()
                 rows_html.append(
                     f"<tr><th>{_highlight_text_node(key, highlight_re)}</th>"
-                    f"<td>{_format_inline(val, highlight_re)}</td></tr>"
+                    f"<td>{_format_inline(val, highlight_re, latex_mode=latex_mode)}</td></tr>"
                 )
             elif raw.strip():
                 rows_html.append(
-                    f'<tr><td colspan="2">{_format_inline(raw.strip(), highlight_re)}</td></tr>'
+                    f'<tr><td colspan="2">'
+                    f"{_format_inline(raw.strip(), highlight_re, latex_mode=latex_mode)}</td></tr>"
                 )
         inner = f'<table class="org-props">{"".join(rows_html)}</table>'
     else:
-        inner_lines = [_format_inline(line, highlight_re) for line in body_lines]
+        inner_lines = [
+            _format_inline(line, highlight_re, latex_mode=latex_mode) for line in body_lines
+        ]
         inner = f'<div class="org-drawer-lines">{"<br>".join(inner_lines)}</div>'
 
     is_open = '<mark class="org-hit">' in inner
@@ -609,7 +677,25 @@ def _render_drawer(name: str, body_lines: list[str], highlight_re: re.Pattern[st
     )
 
 
-def _render_body_blocks(body: str, highlight_re: re.Pattern[str] | None) -> str:
+def _is_plain_prose_line(line: str) -> bool:
+    if not line.strip():
+        return False
+    if _DRAWER_START_RE.match(line) or _BEGIN_BLOCK_RE.match(line) or _BEGIN_LATEX_ENV_RE.match(line):
+        return False
+    if _TABLE_LINE_RE.match(line) or _LIST_ITEM_RE.match(line) or _HR_RE.match(line) or _COMMENT_RE.match(line):
+        return False
+    stripped = line.lstrip()
+    if stripped.startswith((r"\[", "$$")):
+        return False
+    return True
+
+
+def _render_body_blocks(
+    body: str,
+    highlight_re: re.Pattern[str] | None,
+    latex_mode: str = "mathml",
+    eq_counter: list[int] | None = None,
+) -> str:
     """Render an Org heading body or document preamble into structured HTML blocks."""
     if not body:
         return ""
@@ -636,7 +722,14 @@ def _render_body_blocks(body: str, highlight_re: re.Pattern[str] | None) -> str:
                     end_idx = scan
                     break
             if end_idx is not None:
-                out.append(_render_drawer(drawer_name, lines[idx + 1 : end_idx], highlight_re))
+                out.append(
+                    _render_drawer(
+                        drawer_name,
+                        lines[idx + 1 : end_idx],
+                        highlight_re,
+                        latex_mode=latex_mode,
+                    )
+                )
                 idx = end_idx + 1
                 continue
 
@@ -662,21 +755,56 @@ def _render_body_blocks(body: str, highlight_re: re.Pattern[str] | None) -> str:
                         f'<div class="org-code-card">{header_html}'
                         f'<pre class="org-code"><code>{code_html}</code></pre></div>'
                     )
+                elif block_kind == "LATEX" or (
+                    block_kind == "EXPORT" and block_args.lower().startswith("latex")
+                ):
+                    if latex_mode != "off" and inner_text.lstrip().startswith(
+                        (r"\begin{", r"\[", "$$")
+                    ):
+                        out.append(
+                            _render_body_blocks(
+                                inner_text,
+                                highlight_re,
+                                latex_mode=latex_mode,
+                                eq_counter=eq_counter,
+                            )
+                        )
+                    else:
+                        code_html = _highlight_text_node(inner_text, highlight_re)
+                        out.append(
+                            '<div class="org-code-card">'
+                            '<div class="org-code-lang">latex</div>'
+                            f'<pre class="org-code"><code>{code_html}</code></pre></div>'
+                        )
                 elif block_kind == "QUOTE":
-                    q_html = "<br>".join(_format_inline(ln.strip(), highlight_re) for ln in inner_lines)
+                    q_html = "<br>".join(
+                        _format_inline(ln.strip(), highlight_re, latex_mode=latex_mode)
+                        for ln in inner_lines
+                    )
                     out.append(f'<blockquote class="org-quote">{q_html}</blockquote>')
                 elif block_kind == "VERSE":
-                    v_html = "\n".join(_format_inline(ln, highlight_re) for ln in inner_lines)
+                    v_html = "\n".join(
+                        _format_inline(ln, highlight_re, latex_mode=latex_mode)
+                        for ln in inner_lines
+                    )
                     out.append(f'<pre class="org-verse">{v_html}</pre>')
                 elif block_kind == "CENTER":
-                    c_html = "<br>".join(_format_inline(ln.strip(), highlight_re) for ln in inner_lines)
+                    c_html = "<br>".join(
+                        _format_inline(ln.strip(), highlight_re, latex_mode=latex_mode)
+                        for ln in inner_lines
+                    )
                     out.append(f'<div class="org-center">{c_html}</div>')
                 elif block_kind == "COMMENT":
-                    c_html = _render_drawer("COMMENT", inner_lines, highlight_re)
+                    c_html = _render_drawer(
+                        "COMMENT", inner_lines, highlight_re, latex_mode=latex_mode
+                    )
                     out.append(c_html)
                 else:
                     label_html = html.escape(block_kind.title(), quote=False)
-                    b_html = "<br>".join(_format_inline(ln.strip(), highlight_re) for ln in inner_lines)
+                    b_html = "<br>".join(
+                        _format_inline(ln.strip(), highlight_re, latex_mode=latex_mode)
+                        for ln in inner_lines
+                    )
                     out.append(
                         f'<div class="org-callout">'
                         f'<div class="org-callout-title">{label_html}</div>{b_html}</div>'
@@ -684,13 +812,134 @@ def _render_body_blocks(body: str, highlight_re: re.Pattern[str] | None) -> str:
                 idx = end_idx + 1
                 continue
 
+        # Block-level Org-LaTeX math (\[...\], $$...$$, \begin{env}...\end{env})
+        if latex_mode != "off":
+            stripped = line.strip()
+            if stripped.startswith(r"\["):
+                if stripped.endswith(r"\]") and len(stripped) >= 4:
+                    out.append(
+                        render_math_block(
+                            stripped[2:-2],
+                            env=None,
+                            latex_mode=latex_mode,
+                            eq_counter=eq_counter,
+                            highlight_re=highlight_re,
+                        )
+                    )
+                    idx += 1
+                    continue
+                if r"\]" not in stripped[2:]:
+                    end_idx = None
+                    for scan in range(idx + 1, total):
+                        if lines[scan].rstrip().endswith(r"\]"):
+                            end_idx = scan
+                            break
+                    if end_idx is not None:
+                        block_text = "\n".join(lines[idx : end_idx + 1]).strip()
+                        inner_tex = block_text[2:-2]
+                        out.append(
+                            render_math_block(
+                                inner_tex,
+                                env=None,
+                                latex_mode=latex_mode,
+                                eq_counter=eq_counter,
+                                highlight_re=highlight_re,
+                            )
+                        )
+                        idx = end_idx + 1
+                        continue
+
+            if stripped.startswith("$$"):
+                if stripped.endswith("$$") and len(stripped) >= 4:
+                    out.append(
+                        render_math_block(
+                            stripped[2:-2],
+                            env=None,
+                            latex_mode=latex_mode,
+                            eq_counter=eq_counter,
+                            highlight_re=highlight_re,
+                        )
+                    )
+                    idx += 1
+                    continue
+                if "$$" not in stripped[2:]:
+                    end_idx = None
+                    for scan in range(idx + 1, total):
+                        if lines[scan].rstrip().endswith("$$"):
+                            end_idx = scan
+                            break
+                    if end_idx is not None:
+                        block_text = "\n".join(lines[idx : end_idx + 1]).strip()
+                        inner_tex = block_text[2:-2]
+                        out.append(
+                            render_math_block(
+                                inner_tex,
+                                env=None,
+                                latex_mode=latex_mode,
+                                eq_counter=eq_counter,
+                                highlight_re=highlight_re,
+                            )
+                        )
+                        idx = end_idx + 1
+                        continue
+
+            env_match = _BEGIN_LATEX_ENV_RE.match(line)
+            if env_match:
+                env_name = env_match.group(1)
+                env_tok_re = re.compile(rf"\\(begin|end)\{{{re.escape(env_name)}\}}")
+                depth = 0
+                end_idx = None
+                end_pos = -1
+                for scan in range(idx, total):
+                    for tok_m in env_tok_re.finditer(lines[scan]):
+                        if tok_m.group(1) == "begin":
+                            depth += 1
+                        else:
+                            depth -= 1
+                            if depth == 0:
+                                end_idx = scan
+                                end_pos = tok_m.start()
+                                break
+                    if end_idx is not None:
+                        break
+                if end_idx is not None:
+                    open_end = env_match.end()
+                    if end_idx == idx:
+                        inner_tex = line[open_end:end_pos]
+                    else:
+                        middle = lines[idx + 1 : end_idx]
+                        first_part = line[open_end:]
+                        last_part = lines[end_idx][:end_pos]
+                        inner_tex = "\n".join([first_part, *middle, last_part])
+                    if env_name in IS_MATH_ENV:
+                        out.append(
+                            render_math_block(
+                                inner_tex,
+                                env=env_name,
+                                latex_mode=latex_mode,
+                                eq_counter=eq_counter,
+                                highlight_re=highlight_re,
+                            )
+                        )
+                    else:
+                        raw_env = "\n".join(lines[idx : end_idx + 1])
+                        code_html = _highlight_text_node(raw_env, highlight_re)
+                        label_html = html.escape(f"latex ({env_name})", quote=False)
+                        out.append(
+                            f'<div class="org-code-card">'
+                            f'<div class="org-code-lang">{label_html}</div>'
+                            f'<pre class="org-code"><code>{code_html}</code></pre></div>'
+                        )
+                    idx = end_idx + 1
+                    continue
+
         # Org tables
         if _TABLE_LINE_RE.match(line):
             table_lines: list[str] = []
             while idx < total and _TABLE_LINE_RE.match(lines[idx]):
                 table_lines.append(lines[idx])
                 idx += 1
-            out.append(_render_table(table_lines, highlight_re))
+            out.append(_render_table(table_lines, highlight_re, latex_mode=latex_mode))
             continue
 
         # Lists & checklists
@@ -699,7 +948,7 @@ def _render_body_blocks(body: str, highlight_re: re.Pattern[str] | None) -> str:
             while idx < total and _LIST_ITEM_RE.match(lines[idx]):
                 list_lines.append(lines[idx])
                 idx += 1
-            out.append(_render_list_block(list_lines, highlight_re))
+            out.append(_render_list_block(list_lines, highlight_re, latex_mode=latex_mode))
             continue
 
         # Horizontal rule
@@ -710,12 +959,41 @@ def _render_body_blocks(body: str, highlight_re: re.Pattern[str] | None) -> str:
 
         # Comment line (# ... but not #+KEYWORD:)
         if _COMMENT_RE.match(line):
-            out.append(f'<div class="org-comment">{_format_inline(line, highlight_re)}</div>')
+            out.append(
+                f'<div class="org-comment">'
+                f"{_format_inline(line, highlight_re, latex_mode=latex_mode)}</div>"
+            )
             idx += 1
             continue
 
+        # Multi-line inline \(...\) spanning up to 2 line breaks
+        if latex_mode != "off" and r"\(" in line and line.count(r"\(") > line.count(r"\)"):
+            joined_parts = [line]
+            for extra in range(1, 3):
+                if idx + extra >= total or not _is_plain_prose_line(lines[idx + extra]):
+                    break
+                joined_parts.append(lines[idx + extra].strip())
+                candidate = " ".join(joined_parts)
+                if candidate.count(r"\(") <= candidate.count(r"\)"):
+                    out.append(
+                        f'<div class="org-text">'
+                        f"{_format_inline(candidate, highlight_re, latex_mode=latex_mode)}</div>"
+                    )
+                    idx += len(joined_parts)
+                    break
+            else:
+                out.append(
+                    f'<div class="org-text">'
+                    f"{_format_inline(line, highlight_re, latex_mode=latex_mode)}</div>"
+                )
+                idx += 1
+            continue
+
         # Regular text line (preserves original Org line breaks)
-        out.append(f'<div class="org-text">{_format_inline(line, highlight_re)}</div>')
+        out.append(
+            f'<div class="org-text">'
+            f"{_format_inline(line, highlight_re, latex_mode=latex_mode)}</div>"
+        )
         idx += 1
 
     return "".join(out)
@@ -752,6 +1030,7 @@ def _render_heading_header(
     today: date,
     highlight_re: re.Pattern[str] | None,
     show_breadcrumb: bool = False,
+    latex_mode: str = "mathml",
 ) -> str:
     stars_text = "*" * heading.level
     parts = [f'<span class="org-stars">{stars_text}</span>']
@@ -769,7 +1048,7 @@ def _render_heading_header(
             f'<span class="org-prio {prio_cls}">[#{html.escape(heading.priority, quote=False)}]</span>'
         )
 
-    title_html = _format_inline(heading.title, highlight_re)
+    title_html = _format_inline(heading.title, highlight_re, latex_mode=latex_mode)
     title_cls = "org-title org-title-done" if heading.is_done_state else "org-title"
     parts.append(f'<span class="{title_cls}">{title_html}</span>')
 
@@ -834,9 +1113,27 @@ def _build_outline_tree(headings: list[OrgHeading]) -> list[_TreeNode]:
     return roots
 
 
-def _annotate_matches(node: _TreeNode, parsed: _ParsedQuery, today: date, highlight_re: re.Pattern[str] | None) -> int:
-    node.head_html = _render_heading_header(node.heading, today, highlight_re, show_breadcrumb=False)
-    node.body_html = _render_body_blocks(node.heading.body, highlight_re)
+def _annotate_matches(
+    node: _TreeNode,
+    parsed: _ParsedQuery,
+    today: date,
+    highlight_re: re.Pattern[str] | None,
+    latex_mode: str = "mathml",
+    eq_counter: list[int] | None = None,
+) -> int:
+    node.head_html = _render_heading_header(
+        node.heading,
+        today,
+        highlight_re,
+        show_breadcrumb=False,
+        latex_mode=latex_mode,
+    )
+    node.body_html = _render_body_blocks(
+        node.heading.body,
+        highlight_re,
+        latex_mode=latex_mode,
+        eq_counter=eq_counter,
+    )
     self_hit = _heading_matches(node.heading, parsed, today)
     if highlight_re is not None and (
         '<mark class="org-hit">' in node.head_html or '<mark class="org-hit">' in node.body_html
@@ -847,7 +1144,14 @@ def _annotate_matches(node: _TreeNode, parsed: _ParsedQuery, today: date, highli
     child_matched_count = 0
     child_has_match = False
     for child in node.children:
-        child_matched_count += _annotate_matches(child, parsed, today, highlight_re)
+        child_matched_count += _annotate_matches(
+            child,
+            parsed,
+            today,
+            highlight_re,
+            latex_mode=latex_mode,
+            eq_counter=eq_counter,
+        )
         if child.subtree_has_match:
             child_has_match = True
 
@@ -1407,6 +1711,74 @@ mark.org-hit-active {
   padding: 18px 8px;
   text-align: center;
 }
+.org-math, .org-math-block, math {
+  white-space: normal;
+  overflow-wrap: normal;
+  word-break: normal;
+}
+.org-math {
+  display: inline-block;
+  vertical-align: middle;
+  font-size: 1.04em;
+}
+.org-math-display {
+  display: block;
+  text-align: center;
+  margin: 6px 0;
+  overflow-x: auto;
+}
+.org-math-block {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 8px 0;
+  padding: 8px 10px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+.org-math-block-inner {
+  flex: 1 1 auto;
+  text-align: center;
+  overflow-x: auto;
+}
+.org-eq-tag {
+  flex: 0 0 auto;
+  font-family: Menlo, "Courier New", monospace;
+  font-size: 12px;
+  color: #64748b;
+}
+.org-math-boxed {
+  border: 1px solid currentColor;
+  padding: 2px 4px;
+}
+.org-math-cancel {
+  text-decoration: line-through;
+}
+.org-mtext-bold { font-weight: 700; }
+.org-mtext-italic { font-style: italic; }
+.org-mtext-mono, .org-math-verbatim {
+  font-family: Menlo, "Courier New", monospace;
+  font-size: 12.5px;
+  background: #f3f4f6;
+  border-radius: 3px;
+  padding: 0 4px;
+}
+mtable.org-math-align > mtr > mtd:nth-child(odd) {
+  text-align: right;
+  padding-right: 0;
+}
+mtable.org-math-align > mtr > mtd:nth-child(even) {
+  text-align: left;
+  padding-left: 0.25em;
+}
+mtable.org-math-cases > mtr > mtd {
+  text-align: left;
+  padding-right: 0.6em;
+}
 """
 
 _SCROLL_JS = """
@@ -1436,6 +1808,8 @@ def render_org_html(
 ) -> OrgSearchResult:
     """Render an OrgDocument to self-contained HTML with formatting, search, and wrap mode."""
     current_day = today or date.today()
+    latex_mode = resolve_latex_mode(doc)
+    eq_counter = [0]
     parsed = _parse_search_query(search_query)
     highlight_re = _build_highlight_re(parsed.highlight_terms)
     has_highlight_terms = highlight_re is not None
@@ -1461,7 +1835,12 @@ def render_org_html(
 
     preamble_html = ""
     if doc.preamble:
-        rendered_preamble = _render_body_blocks(doc.preamble, highlight_re)
+        rendered_preamble = _render_body_blocks(
+            doc.preamble,
+            highlight_re,
+            latex_mode=latex_mode,
+            eq_counter=eq_counter,
+        )
         if not (filter_headings and parsed.has_query):
             preamble_html = f'<section class="org-preamble">{rendered_preamble}</section>'
         elif has_highlight_terms and '<mark class="org-hit">' in rendered_preamble:
@@ -1471,12 +1850,28 @@ def render_org_html(
     matched_headings = 0
 
     if not doc.headings and not doc.preamble and doc.raw_text:
-        body_html = _render_body_blocks(doc.raw_text, highlight_re)
+        body_html = _render_body_blocks(
+            doc.raw_text,
+            highlight_re,
+            latex_mode=latex_mode,
+            eq_counter=eq_counter,
+        )
     elif filter_headings and parsed.has_query:
         cards: list[str] = []
         for heading in doc.headings:
-            head_html = _render_heading_header(heading, current_day, highlight_re, show_breadcrumb=True)
-            h_body_html = _render_body_blocks(heading.body, highlight_re)
+            head_html = _render_heading_header(
+                heading,
+                current_day,
+                highlight_re,
+                show_breadcrumb=True,
+                latex_mode=latex_mode,
+            )
+            h_body_html = _render_body_blocks(
+                heading.body,
+                highlight_re,
+                latex_mode=latex_mode,
+                eq_counter=eq_counter,
+            )
             matched = _heading_matches(heading, parsed, current_day)
             if has_highlight_terms and (
                 '<mark class="org-hit">' in head_html or '<mark class="org-hit">' in h_body_html
@@ -1511,7 +1906,14 @@ def render_org_html(
     else:
         roots = _build_outline_tree(doc.headings)
         for root in roots:
-            matched_headings += _annotate_matches(root, parsed, current_day, highlight_re)
+            matched_headings += _annotate_matches(
+                root,
+                parsed,
+                current_day,
+                highlight_re,
+                latex_mode=latex_mode,
+                eq_counter=eq_counter,
+            )
         body_html = "".join(
             _render_tree_node(
                 root,

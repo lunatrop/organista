@@ -13,6 +13,7 @@ organista/
 │   ├── __init__.py
 │   ├── gdrive_auth.py       # OAuth 2.0 PKCE loopback flow, token refresh, keychain/file store
 │   ├── org_parser.py        # Pure-Python Org-mode parser (headings, TODOs, tags, metadata)
+│   ├── org_latex.py         # Offline Org-LaTeX parser and LaTeX-to-MathML Core compiler
 │   ├── org_format.py        # HTML formatter, Orgzly-style search engine, viewport prefs
 │   ├── viewport.py          # WebView-backed Org reader with search bar & word-wrap toggle
 │   ├── sources.py           # Google Drive REST API v3, picked Files cache, and iCloud source
@@ -21,6 +22,7 @@ organista/
     ├── stubs/ui.py          # Lightweight Pythonista `ui` stub for remote testing
     ├── test_gdrive_auth.py
     ├── test_org_parser.py
+    ├── test_org_latex.py
     ├── test_org_format.py
     ├── test_sources.py
     └── test_app_smoke.py
@@ -67,6 +69,7 @@ Once signed in to Google Drive:
 
 Opening a `.org` file loads it into a formatted `ui.WebView` viewport inspired by Orgzly, Organice, and MobileOrg:
 - **Formatting:** collapsible outline levels, color-coded TODO/DONE/CANCELED badges, priorities (`[#A]`–`[#C]`), tags, `SCHEDULED`/`DEADLINE` (with overdue highlights)/`CLOSED` chips, folded `:PROPERTIES:`/`:LOGBOOK:` drawers, Org tables, checklists (`[ ]`/`[X]`/`[-]`), source/quote blocks, links, timestamps, statistics cookies, and boundary-aware inline markup (`*bold*`, `/italic/`, `_underline_`, `+strike+`, `~code~`, `=verbatim=`).
+- **Math (`org-latex`):** offline, zero-CDN LaTeX-to-MathML Core rendering natively displayed by iOS WebKit for `$...$`, `\(...\)`, `\[...\]`, `$$...$$`, `@@latex:...@@`, `#+BEGIN_EXPORT latex` / `#+BEGIN_LATEX`, math environments (`equation`, `align`, `gather`, `multline`, `pmatrix`/`bmatrix`/`vmatrix`, `cases`, `array`), and Org entities (`\alpha`, `\Rightarrow`, `\infty`, `\dollar`). Respects `#+OPTIONS: tex:nil` and `#+OPTIONS: tex:verbatim`.
 - **Search (`🔍 Search`):** live full-text match highlighting with **`▲`/`▼`** prev/next navigation, plus Orgzly-style structured queries (`i.todo`, `.it.done`, `t.work` with inheritance, `tn.work`, `p.a`, `s.today`, `d.overdue`, `OR`, quoted phrases, and `-`/`.` negation). Tap **`Filter`/`All`** to switch between the full outline and matched headings with ancestor breadcrumbs.
 - **Controls:** **`Wrap: ON`/`Wrap: OFF`** toggles soft word wrap vs horizontal scrolling (persisted in `~/.organista/viewport_prefs.json`), **`Fold`/`Unfold`** collapses or expands all headings, and **`⤢ Full`/`⤡ Split`** toggles full-height reading mode.
 
