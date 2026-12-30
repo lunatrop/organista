@@ -16,6 +16,23 @@ _PROPS_START_RE = re.compile(r"^[ \t]*:PROPERTIES:[ \t]*$", re.IGNORECASE)
 _DRAWER_END_RE = re.compile(r"^[ \t]*:END:[ \t]*$", re.IGNORECASE)
 _PROP_ENTRY_RE = re.compile(r"^[ \t]*:([A-Za-z0-9_+-]+):[ \t]*(.*?)[ \t]*$")
 _KW_SUFFIX_RE = re.compile(r"\([^)]*\)$")
+_AFFILIATED_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "ATTR_LATEX",
+        "ATTR_HTML",
+        "ATTR_ORG",
+        "ATTR_ASCII",
+        "ATTR_BEAMER",
+        "ATTR_ODT",
+        "CAPTION",
+        "NAME",
+        "LABEL",
+        "TBLNAME",
+        "RESULTS",
+        "HEADER",
+        "LATEX",
+    }
+)
 
 DEFAULT_ACTIVE_KEYWORDS: tuple[str, ...] = ("TODO", "NEXT", "WAITING", "HOLD")
 DEFAULT_DONE_KEYWORDS: tuple[str, ...] = ("DONE", "CANCELED", "CANCELLED")
@@ -237,6 +254,9 @@ def parse_org(text: str) -> OrgDocument:
             if meta_match:
                 key, value = meta_match.groups()
                 upper_key = key.upper()
+                if upper_key in _AFFILIATED_KEYWORDS or upper_key.startswith("ATTR_"):
+                    preamble_lines.append(line)
+                    continue
                 metadata[upper_key] = value.strip()
                 if upper_key in ("TODO", "SEQ_TODO", "TYP_TODO"):
                     active_part, done_part = _parse_todo_line(value)

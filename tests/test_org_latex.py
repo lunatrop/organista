@@ -208,3 +208,154 @@ def test_multiline_inline_paren_math_and_table_math() -> None:
     html = render_org_html(parse_org(org)).html
     assert len(_MATH_BLOCK_RE.findall(html)) == 2
     assert "<msup><mi>x</mi><mn>2</mn></msup>" in html
+
+
+def test_attr_latex_math_matrices_and_chained_multiplication() -> None:
+    org = (
+        "* Matrices\n"
+        "#+ATTR_LaTeX: :mode math :environment bmatrix :math-suffix \\times\n"
+        "| 1 | 2 |\n"
+        "| 3 | 4 |\n"
+        "#+ATTR_LATEX: :mode math :environment bmatrix\n"
+        "| 5 | 6 |\n"
+        "| 7 | 8 |\n"
+        "\n"
+        "Inline matrix:\n"
+        "#+attr_latex: :mode inline-math :environment pmatrix\n"
+        "| a | b |\n"
+        "| c | d |\n"
+        "\n"
+        "Array env:\n"
+        "#+ATTR_LaTeX: :mode math :environment array :align |l|c|r|\n"
+        "| x | y | z |\n"
+    )
+    html = render_org_html(parse_org(org)).html
+
+    assert "ATTR_LaTeX" not in html
+    assert "ATTR_LATEX" not in html
+    assert "attr_latex" not in html
+
+    # Chained bmatrix tables share a single display math block with multiplication sign
+    math_blocks = re.findall(r'<div class="org-math-block">.*?</div>\s*</div>', html, re.DOTALL)
+    assert len(math_blocks) == 2
+    chained = math_blocks[0]
+    assert chained.count('class="org-math-matrix"') == 2
+    assert "×" in chained
+    assert "<mn>1</mn>" in chained and "<mn>8</mn>" in chained
+
+    # Inline pmatrix renders as inline math span
+    assert 'class="org-math"' in html
+    assert "<mi>a</mi>" in html and "<mi>d</mi>" in html
+
+    # Array env renders as math block
+    array_block = math_blocks[1]
+    assert "<mi>x</mi>" in array_block and "<mi>y</mi>" in array_block and "<mi>z</mi>" in array_block
+
+
+def test_attr_latex_regular_table_align_booktabs_width_and_caption() -> None:
+    org = (
+        "* Tables\n"
+        "#+CAPTION: Results for $\\alpha$\n"
+        "#+ATTR_LaTeX: :align lcr :booktabs t :width 0.8\\textwidth :center nil\n"
+        "| Left | Center | Right |\n"
+        "|------+--------+-------|\n"
+        "| a | b | c |\n"
+    )
+    html = render_org_html(parse_org(org)).html
+
+    assert "ATTR_LaTeX" not in html
+    assert "#+CAPTION" not in html
+    assert "org-table-booktabs" in html
+    assert "width:80%" in html
+    assert "margin-left:0" in html
+    assert "text-align:left" in html
+    assert "text-align:center" in html
+    assert "text-align:right" in html
+    assert "<caption>" in html
+    assert "<mi>α</mi>" in html
+
+
+def test_attr_latex_special_theorem_and_proof_blocks_with_nested_math() -> None:
+    org = (
+        "* Theorems\n"
+        "#+ATTR_LaTeX: :options [Euler's Identity $e^{i\\pi}+1=0$]\n"
+        "#+BEGIN_theorem\n"
+        "A fundamental relation.\n"
+        "#+END_theorem\n"
+        "\n"
+        "#+ATTR_LaTeX: :options [Proof of Theorem 1]\n"
+        "#+BEGIN_proof\n"
+        "Consider:\n"
+        "\\[\n"
+        "e^{i\\theta} = \\cos\\theta + i\\sin\\theta\n"
+        "\\]\n"
+        "#+END_proof\n"
+    )
+    html = render_org_html(parse_org(org)).html
+
+    assert "ATTR_LaTeX" not in html
+    assert '<div class="org-theorem">' in html
+    assert "Euler" in html and "<mi>π</mi>" in html
+    assert '<div class="org-proof">' in html
+    assert '<div class="org-proof-title">Proof of Theorem 1</div>' in html
+    assert 'display="block"' in html
+    assert '<div class="org-proof-qed">∎</div>' in html
+
+
+def test_attr_latex_lists_hr_preamble_orphan_and_search() -> None:
+    org = (
+        "#+ATTR_LaTeX: :mode math :environment bmatrix\n"
+        "| 9 | 0 |\n"
+        "| 0 | 9 |\n"
+        "\n"
+        "* Details\n"
+        "#+attr_latex: :environment itemize*\n"
+        "#+attr_latex: :options [label=(\\alph*)]\n"
+        "- first\n"
+        "- second\n"
+        "\n"
+        "#+ATTR_LaTeX: :width .6\\textwidth :thickness 0.8pt\n"
+        "-----\n"
+        "\n"
+        "#+LATEX: \\newpage\n"
+        "\n"
+        "#+ATTR_LaTeX: :width 0.5\\textwidth\n"
+        "\n"
+        "Plain paragraph after blank line.\n"
+    )
+    doc = parse_org(org)
+    res = render_org_html(doc)
+    html = res.html
+
+    assert "ATTR_LaTeX" not in html
+    assert "attr_latex" not in html
+    # Preamble matrix rendered
+    assert "<mn>9</mn>" in html and 'class="org-math-matrix"' in html
+    # Stacked list attrs
+    assert "org-list-inline" in html
+    assert "list-style-type:lower-alpha" in html
+    # Horizontal rule styling and #+LATEX: \newpage
+    assert 'class="org-hr"' in html
+    assert "width:60%" in html
+    assert "border-top-width:0.8pt" in html
+    assert '<hr class="org-hr">' in html
+    # Orphan #+ATTR_LaTeX before blank line does not wrap later paragraph
+    assert '<div class="org-text">Plain paragraph after blank line.</div>' in html
+    assert "width:50%" not in html
+
+    # Search matches inside :mode math matrix and :options [...]
+    res_matrix = render_org_html(doc, search_query="9")
+    assert res_matrix.match_count >= 1
+    assert '<mark id="org-hit-0"' in res_matrix.html
+
+    opt_doc = parse_org(
+        "* Search Opt\n"
+        "#+ATTR_LaTeX: :options [Special Lemma]\n"
+        "#+BEGIN_theorem\n"
+        "Body text.\n"
+        "#+END_theorem\n"
+    )
+    res_opt = render_org_html(opt_doc, search_query='"Special Lemma"')
+    assert res_opt.match_count == 1
+    assert '<mark id="org-hit-0"' in res_opt.html
+

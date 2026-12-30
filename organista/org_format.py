@@ -12,10 +12,18 @@ from pathlib import Path
 from typing import Callable
 
 from organista.org_latex import (
+    AffiliatedAttrs,
     IS_MATH_ENV,
+    extract_table_data_rows,
+    latex_dim_to_css,
+    latex_fontsize_to_css,
+    parse_latex_table_align,
+    parse_org_plist,
     render_math_block,
+    render_math_span,
     resolve_latex_mode,
     stash_inline_latex,
+    table_rows_to_latex,
 )
 from organista.org_parser import OrgDocument, OrgHeading
 
@@ -42,6 +50,8 @@ _DRAWER_START_RE = re.compile(r"^[ \t]*:([A-Za-z0-9_-]+):[ \t]*$")
 _DRAWER_END_RE = re.compile(r"^[ \t]*:END:[ \t]*$", re.IGNORECASE)
 _PROP_LINE_RE = re.compile(r"^[ \t]*:([A-Za-z0-9_+-]+):[ \t]*(.*?)[ \t]*$")
 _BEGIN_BLOCK_RE = re.compile(r"^[ \t]*#\+BEGIN_(\w+)(?:[ \t]+(.*))?$", re.IGNORECASE)
+_END_BLOCK_RE = re.compile(r"^[ \t]*#\+END_\w+", re.IGNORECASE)
+_AFFILIATED_LINE_RE = re.compile(r"^[ \t]*#\+(\w+)(?:\[.*\])?:[ \t]*(.*)$")
 _BEGIN_LATEX_ENV_RE = re.compile(r"^[ \t]*\\begin\{([A-Za-z]+\*?)\}")
 _TABLE_LINE_RE = re.compile(r"^[ \t]*\|")
 _TABLE_SEP_RE = re.compile(r"^[ \t]*\|[-+]+(?:[-+:|]*[-+])?\|[ \t]*$")
@@ -51,6 +61,26 @@ _DESC_TERM_RE = re.compile(r"^(.*?)[ \t]+::(?:[ \t]+(.*))?$")
 _HR_RE = re.compile(r"^[ \t]*-{5,}[ \t]*$")
 _COMMENT_RE = re.compile(r"^[ \t]*#(?!\+)(.*)$")
 _NUMBER_RE = re.compile(r"^[+-]?\d+(?:[.,]\d+)?%?$")
+_THEOREM_ENVS: frozenset[str] = frozenset(
+    {
+        "theorem",
+        "lemma",
+        "proposition",
+        "corollary",
+        "definition",
+        "example",
+        "remark",
+        "note",
+        "claim",
+        "conjecture",
+        "axiom",
+        "proof",
+        "abstract",
+    }
+)
+_LIST_LABEL_OPT_RE = re.compile(r"label\s*=\s*(\{[^}]*\}|\([^)]*\)|[^\s,\]]+)")
+_MY_CAPTION_RE = re.compile(r"^\\MyCaption\{(.*)\}$")
+_PAGEBREAK_CMDS: frozenset[str] = frozenset({r"\newpage", r"\clearpage", r"\pagebreak"})
 
 _HTML_TAG_SPLIT_RE = re.compile(r"(<[^>]+>)")
 _MARK_RE = re.compile(r'<mark class="org-hit">')
@@ -498,11 +528,109 @@ def _format_inline(
 # --- Body block renderer ---
 
 
+def _clean_caption_text(raw: str) -> str:
+    match = _MY_CAPTION_RE.match(raw.strip())
+    return match.group(1).strip() if match else raw.strip()
+
+
+def _strip_outer_brackets(raw: str) -> str:
+    stripped = raw.strip()
+    if len(stripped) < 2 or stripped[0] != "[" or stripped[-1] != "]":
+        return stripped
+    depth = 0
+    for idx, ch in enumerate(stripped):
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+            if depth == 0 and idx < len(stripped) - 1:
+                return stripped
+    return stripped[1:-1].strip() if depth == 0 else stripped
+
+
+def _is_math_table_attrs(attrs_dict: dict[str, str]) -> bool:
+    mode = attrs_dict.get("mode", "").strip().lower()
+    env = attrs_dict.get("environment", "").strip()
+    return mode in ("math", "inline-math") or env in IS_MATH_ENV
+
+
+def _has_nested_block(lines: list[str]) -> bool:
+    for ln in lines:
+        stripped = ln.lstrip()
+        if not stripped:
+            continue
+        if stripped.startswith((r"\begin{", r"\[", "$$", "#+")):
+            return True
+        if (
+            _TABLE_LINE_RE.match(ln)
+            or _LIST_ITEM_RE.match(ln)
+            or _HR_RE.match(ln)
+            or _DRAWER_START_RE.match(ln)
+        ):
+            return True
+    return False
+
+
+def _wrap_with_attrs_and_caption(
+    inner_html: str,
+    attrs: AffiliatedAttrs,
+    highlight_re: re.Pattern[str] | None,
+    latex_mode: str,
+    *,
+    include_caption: bool = True,
+    apply_width: bool = True,
+    apply_fontsize: bool = True,
+) -> str:
+    caption_raw = (attrs.caption or attrs.latex.get("caption")) if include_caption else None
+    classes = ["org-attr-box"]
+    styles: list[str] = []
+
+    if apply_width:
+        width_css = latex_dim_to_css(attrs.latex.get("width"))
+        if width_css:
+            styles.append(f"width:{width_css}")
+    if apply_fontsize:
+        fs_css = latex_fontsize_to_css(attrs.latex.get("fontsize"))
+        if fs_css:
+            styles.append(f"font-size:{fs_css}")
+
+    center_val = attrs.latex.get("center", "").strip().lower()
+    if center_val in ("nil", "false"):
+        classes.append("org-align-left")
+    elif center_val in ("t", "true"):
+        classes.append("org-align-center")
+
+    float_val = attrs.latex.get("float", "").strip().lower()
+    if float_val == "left":
+        classes.append("org-float-left")
+    elif float_val in ("right", "wrap"):
+        classes.append("org-float-right")
+
+    if len(classes) == 1 and not styles and not caption_raw:
+        return inner_html
+
+    style_attr = f' style="{";".join(styles)}"' if styles else ""
+    caption_html = ""
+    if caption_raw:
+        cleaned_cap = _clean_caption_text(caption_raw)
+        caption_html = (
+            f'<div class="org-caption">'
+            f"{_format_inline(cleaned_cap, highlight_re, latex_mode=latex_mode)}</div>"
+        )
+    return f'<div class="{" ".join(classes)}"{style_attr}>{inner_html}{caption_html}</div>'
+
+
 def _render_table(
     rows: list[str],
     highlight_re: re.Pattern[str] | None,
     latex_mode: str = "mathml",
+    latex_attrs: dict[str, str] | None = None,
+    caption: str | None = None,
 ) -> str:
+    attrs = latex_attrs or {}
+    alignments, has_vlines = parse_latex_table_align(attrs.get("align"))
+    is_booktabs = attrs.get("booktabs", "").strip().lower() in ("t", "true", "yes")
+
     parsed_rows: list[list[str] | None] = []
     for line in rows:
         if _TABLE_SEP_RE.match(line):
@@ -535,24 +663,67 @@ def _render_table(
     if pending:
         body_rows.extend(pending)
 
-    parts = ['<div class="org-table-wrap"><table class="org-table">']
+    table_classes = ["org-table"]
+    if is_booktabs:
+        table_classes.append("org-table-booktabs")
+    elif has_vlines:
+        table_classes.append("org-table-vlines")
+
+    table_styles: list[str] = []
+    width_css = latex_dim_to_css(attrs.get("width"))
+    if width_css:
+        table_styles.append(f"width:{width_css}")
+        table_styles.append("min-width:auto")
+    fs_css = latex_fontsize_to_css(attrs.get("fontsize"))
+    if fs_css:
+        table_styles.append(f"font-size:{fs_css}")
+    center_val = attrs.get("center", "").strip().lower()
+    if center_val in ("nil", "false"):
+        table_styles.append("margin-left:0")
+        table_styles.append("margin-right:auto")
+        if "min-width:auto" not in table_styles:
+            table_styles.append("min-width:auto")
+    elif center_val in ("t", "true"):
+        table_styles.append("margin-left:auto")
+        table_styles.append("margin-right:auto")
+        if "min-width:auto" not in table_styles:
+            table_styles.append("min-width:auto")
+
+    t_style_attr = f' style="{";".join(table_styles)}"' if table_styles else ""
+    parts = [f'<div class="org-table-wrap"><table class="{" ".join(table_classes)}"{t_style_attr}>']
+    if caption:
+        cleaned_cap = _clean_caption_text(caption)
+        parts.append(
+            f"<caption>{_format_inline(cleaned_cap, highlight_re, latex_mode=latex_mode)}</caption>"
+        )
     if header_rows:
         parts.append("<thead>")
         for row in header_rows:
-            cells_html = "".join(
-                f"<th>{_format_inline(cell, highlight_re, latex_mode=latex_mode)}</th>"
-                for cell in row
-            )
-            parts.append(f"<tr>{cells_html}</tr>")
+            cells_out: list[str] = []
+            for col_idx, cell in enumerate(row):
+                style_attr = (
+                    f' style="text-align:{alignments[col_idx]}"'
+                    if col_idx < len(alignments)
+                    else ""
+                )
+                cells_out.append(
+                    f"<th{style_attr}>{_format_inline(cell, highlight_re, latex_mode=latex_mode)}</th>"
+                )
+            parts.append(f"<tr>{''.join(cells_out)}</tr>")
         parts.append("</thead>")
     if body_rows:
         parts.append("<tbody>")
         for row in body_rows:
-            cells_out: list[str] = []
-            for cell in row:
-                cls = ' class="num"' if _NUMBER_RE.match(cell) else ""
+            cells_out = []
+            for col_idx, cell in enumerate(row):
+                if col_idx < len(alignments):
+                    attr = f' style="text-align:{alignments[col_idx]}"'
+                elif _NUMBER_RE.match(cell):
+                    attr = ' class="num"'
+                else:
+                    attr = ""
                 cells_out.append(
-                    f"<td{cls}>{_format_inline(cell, highlight_re, latex_mode=latex_mode)}</td>"
+                    f"<td{attr}>{_format_inline(cell, highlight_re, latex_mode=latex_mode)}</td>"
                 )
             parts.append(f"<tr>{''.join(cells_out)}</tr>")
         parts.append("</tbody>")
@@ -560,12 +731,39 @@ def _render_table(
     return "".join(parts)
 
 
+def _list_style_from_options(opts: str) -> str:
+    if not opts:
+        return ""
+    match = _LIST_LABEL_OPT_RE.search(opts)
+    if not match:
+        return ""
+    val = match.group(1).strip()
+    if r"\alph*" in val:
+        return "list-style-type:lower-alpha"
+    if r"\Alph*" in val:
+        return "list-style-type:upper-alpha"
+    if r"\roman*" in val:
+        return "list-style-type:lower-roman"
+    if r"\Roman*" in val:
+        return "list-style-type:upper-roman"
+    if val == "{}":
+        return "list-style-type:none"
+    return ""
+
+
 def _render_list_block(
     lines: list[str],
     highlight_re: re.Pattern[str] | None,
     latex_mode: str = "mathml",
+    latex_attrs: dict[str, str] | None = None,
 ) -> str:
     """Render nested Org unordered, ordered, checkbox, and description lists."""
+    attrs = latex_attrs or {}
+    env_name = attrs.get("environment", "").strip()
+    opts = attrs.get("options", "")
+    is_inline = env_name.endswith("*")
+    outer_style = _list_style_from_options(opts)
+
     html_parts: list[str] = []
     stack: list[tuple[int, str]] = []  # (indent_len, tag_name)
 
@@ -584,7 +782,9 @@ def _render_list_block(
 
         if not stack:
             stack.append((indent, tag))
-            html_parts.append(f"<{tag} class=\"org-list\">")
+            list_classes = "org-list org-list-inline" if is_inline else "org-list"
+            style_attr = f' style="{outer_style}"' if outer_style else ""
+            html_parts.append(f'<{tag} class="{list_classes}"{style_attr}>')
         elif indent > stack[-1][0]:
             stack.append((indent, tag))
             html_parts.append(f"<{tag} class=\"org-list\">")
@@ -680,7 +880,13 @@ def _render_drawer(
 def _is_plain_prose_line(line: str) -> bool:
     if not line.strip():
         return False
-    if _DRAWER_START_RE.match(line) or _BEGIN_BLOCK_RE.match(line) or _BEGIN_LATEX_ENV_RE.match(line):
+    if (
+        _DRAWER_START_RE.match(line)
+        or _BEGIN_BLOCK_RE.match(line)
+        or _END_BLOCK_RE.match(line)
+        or _AFFILIATED_LINE_RE.match(line)
+        or _BEGIN_LATEX_ENV_RE.match(line)
+    ):
         return False
     if _TABLE_LINE_RE.match(line) or _LIST_ITEM_RE.match(line) or _HR_RE.match(line) or _COMMENT_RE.match(line):
         return False
@@ -701,6 +907,7 @@ def _render_body_blocks(
         return ""
     lines = body.splitlines()
     out: list[str] = []
+    pending = AffiliatedAttrs()
     idx = 0
     total = len(lines)
 
@@ -708,9 +915,64 @@ def _render_body_blocks(
         line = lines[idx]
 
         if not line.strip():
+            pending = AffiliatedAttrs()
             out.append('<div class="org-spacer"></div>')
             idx += 1
             continue
+
+        # Affiliated keywords (#+ATTR_LaTeX:, #+CAPTION:, #+NAME:, #+LATEX:, etc.)
+        if not _BEGIN_BLOCK_RE.match(line) and not _END_BLOCK_RE.match(line):
+            aff_match = _AFFILIATED_LINE_RE.match(line)
+            if aff_match:
+                kw = aff_match.group(1).upper()
+                val = aff_match.group(2).strip()
+                if kw == "ATTR_LATEX":
+                    pending.latex.update(parse_org_plist(val))
+                    idx += 1
+                    continue
+                if kw == "CAPTION":
+                    pending.caption = f"{pending.caption} {val}".strip() if pending.caption else val
+                    idx += 1
+                    continue
+                if kw in ("NAME", "LABEL", "TBLNAME"):
+                    pending.name = val
+                    idx += 1
+                    continue
+                if kw.startswith("ATTR_") or kw in ("RESULTS", "HEADER"):
+                    idx += 1
+                    continue
+                if kw == "LATEX":
+                    attrs = pending
+                    pending = AffiliatedAttrs()
+                    if latex_mode != "off" and val:
+                        if val in _PAGEBREAK_CMDS:
+                            out.append('<hr class="org-hr">')
+                        elif val.startswith((r"\begin{", r"\[", "$$")):
+                            rendered = _render_body_blocks(
+                                val,
+                                highlight_re,
+                                latex_mode=latex_mode,
+                                eq_counter=eq_counter,
+                            )
+                            out.append(
+                                _wrap_with_attrs_and_caption(
+                                    rendered, attrs, highlight_re, latex_mode
+                                )
+                            )
+                        elif any(delim in val for delim in ("$", r"\(", r"\[")):
+                            rendered = (
+                                f'<div class="org-text">'
+                                f"{_format_inline(val, highlight_re, latex_mode=latex_mode)}</div>"
+                            )
+                            out.append(
+                                _wrap_with_attrs_and_caption(
+                                    rendered, attrs, highlight_re, latex_mode
+                                )
+                            )
+                        elif val.startswith(r"\vspace"):
+                            out.append('<div class="org-spacer"></div>')
+                    idx += 1
+                    continue
 
         # Drawers (:PROPERTIES:, :LOGBOOK:, custom drawers)
         drawer_match = _DRAWER_START_RE.match(line)
@@ -722,6 +984,7 @@ def _render_body_blocks(
                     end_idx = scan
                     break
             if end_idx is not None:
+                pending = AffiliatedAttrs()
                 out.append(
                     _render_drawer(
                         drawer_name,
@@ -745,15 +1008,56 @@ def _render_body_blocks(
                     end_idx = scan
                     break
             if end_idx is not None:
+                attrs = pending
+                pending = AffiliatedAttrs()
                 inner_lines = lines[idx + 1 : end_idx]
                 inner_text = "\n".join(inner_lines)
-                if block_kind in ("SRC", "EXAMPLE"):
-                    lang = block_args.split()[0] if block_args else block_kind.lower()
-                    header_html = f'<div class="org-code-lang">{html.escape(lang, quote=False)}</div>'
-                    code_html = _highlight_text_node(inner_text, highlight_re)
+                env_override = attrs.latex.get("environment", "").strip()
+                mode_override = attrs.latex.get("mode", "").strip().lower()
+
+                if latex_mode != "off" and (
+                    mode_override in ("math", "inline-math") or env_override in IS_MATH_ENV
+                ):
+                    if mode_override == "inline-math":
+                        rendered = render_math_span(
+                            inner_text,
+                            display=False,
+                            latex_mode=latex_mode,
+                            highlight_re=highlight_re,
+                        )
+                    else:
+                        rendered = render_math_block(
+                            inner_text,
+                            env=env_override or None,
+                            latex_mode=latex_mode,
+                            eq_counter=eq_counter,
+                            highlight_re=highlight_re,
+                        )
                     out.append(
+                        _wrap_with_attrs_and_caption(
+                            rendered, attrs, highlight_re, latex_mode
+                        )
+                    )
+                elif block_kind in ("SRC", "EXAMPLE"):
+                    lang = block_args.split()[0] if block_args else block_kind.lower()
+                    opts_raw = attrs.latex.get("options", "").strip()
+                    if env_override:
+                        lang_label = f"{lang} · {env_override}"
+                    elif opts_raw:
+                        short_opts = opts_raw if len(opts_raw) <= 28 else opts_raw[:25] + "..."
+                        lang_label = f"{lang} · {short_opts}"
+                    else:
+                        lang_label = lang
+                    header_html = f'<div class="org-code-lang">{html.escape(lang_label, quote=False)}</div>'
+                    code_html = _highlight_text_node(inner_text, highlight_re)
+                    card = (
                         f'<div class="org-code-card">{header_html}'
                         f'<pre class="org-code"><code>{code_html}</code></pre></div>'
+                    )
+                    out.append(
+                        _wrap_with_attrs_and_caption(
+                            card, attrs, highlight_re, latex_mode
+                        )
                     )
                 elif block_kind == "LATEX" or (
                     block_kind == "EXPORT" and block_args.lower().startswith("latex")
@@ -761,53 +1065,146 @@ def _render_body_blocks(
                     if latex_mode != "off" and inner_text.lstrip().startswith(
                         (r"\begin{", r"\[", "$$")
                     ):
+                        rendered = _render_body_blocks(
+                            inner_text,
+                            highlight_re,
+                            latex_mode=latex_mode,
+                            eq_counter=eq_counter,
+                        )
                         out.append(
-                            _render_body_blocks(
-                                inner_text,
-                                highlight_re,
-                                latex_mode=latex_mode,
-                                eq_counter=eq_counter,
+                            _wrap_with_attrs_and_caption(
+                                rendered, attrs, highlight_re, latex_mode
                             )
                         )
                     else:
                         code_html = _highlight_text_node(inner_text, highlight_re)
-                        out.append(
+                        card = (
                             '<div class="org-code-card">'
                             '<div class="org-code-lang">latex</div>'
                             f'<pre class="org-code"><code>{code_html}</code></pre></div>'
                         )
+                        out.append(
+                            _wrap_with_attrs_and_caption(
+                                card, attrs, highlight_re, latex_mode
+                            )
+                        )
                 elif block_kind == "QUOTE":
-                    q_html = "<br>".join(
-                        _format_inline(ln.strip(), highlight_re, latex_mode=latex_mode)
-                        for ln in inner_lines
+                    if _has_nested_block(inner_lines):
+                        q_html = _render_body_blocks(
+                            inner_text,
+                            highlight_re,
+                            latex_mode=latex_mode,
+                            eq_counter=eq_counter,
+                        )
+                    else:
+                        q_html = "<br>".join(
+                            _format_inline(ln.strip(), highlight_re, latex_mode=latex_mode)
+                            for ln in inner_lines
+                        )
+                    env_attr = (
+                        f' data-env="{html.escape(env_override, quote=True)}"'
+                        if env_override
+                        else ""
                     )
-                    out.append(f'<blockquote class="org-quote">{q_html}</blockquote>')
+                    card = f'<blockquote class="org-quote"{env_attr}>{q_html}</blockquote>'
+                    out.append(
+                        _wrap_with_attrs_and_caption(
+                            card, attrs, highlight_re, latex_mode
+                        )
+                    )
                 elif block_kind == "VERSE":
                     v_html = "\n".join(
                         _format_inline(ln, highlight_re, latex_mode=latex_mode)
                         for ln in inner_lines
                     )
-                    out.append(f'<pre class="org-verse">{v_html}</pre>')
-                elif block_kind == "CENTER":
-                    c_html = "<br>".join(
-                        _format_inline(ln.strip(), highlight_re, latex_mode=latex_mode)
-                        for ln in inner_lines
+                    v_styles: list[str] = []
+                    fs_css = latex_fontsize_to_css(attrs.latex.get("fontsize"))
+                    if fs_css:
+                        v_styles.append(f"font-size:{fs_css}")
+                    if attrs.latex.get("center", "").strip().lower() in ("t", "true"):
+                        v_styles.append("text-align:center")
+                    v_style_attr = f' style="{";".join(v_styles)}"' if v_styles else ""
+                    card = f'<pre class="org-verse"{v_style_attr}>{v_html}</pre>'
+                    out.append(
+                        _wrap_with_attrs_and_caption(
+                            card,
+                            attrs,
+                            highlight_re,
+                            latex_mode,
+                            apply_fontsize=False,
+                        )
                     )
-                    out.append(f'<div class="org-center">{c_html}</div>')
+                elif block_kind == "CENTER":
+                    if _has_nested_block(inner_lines):
+                        c_html = _render_body_blocks(
+                            inner_text,
+                            highlight_re,
+                            latex_mode=latex_mode,
+                            eq_counter=eq_counter,
+                        )
+                    else:
+                        c_html = "<br>".join(
+                            _format_inline(ln.strip(), highlight_re, latex_mode=latex_mode)
+                            for ln in inner_lines
+                        )
+                    card = f'<div class="org-center">{c_html}</div>'
+                    out.append(
+                        _wrap_with_attrs_and_caption(
+                            card, attrs, highlight_re, latex_mode
+                        )
+                    )
                 elif block_kind == "COMMENT":
                     c_html = _render_drawer(
                         "COMMENT", inner_lines, highlight_re, latex_mode=latex_mode
                     )
                     out.append(c_html)
                 else:
-                    label_html = html.escape(block_kind.title(), quote=False)
-                    b_html = "<br>".join(
-                        _format_inline(ln.strip(), highlight_re, latex_mode=latex_mode)
-                        for ln in inner_lines
+                    effective_kind = env_override or block_kind
+                    lower_kind = effective_kind.lower()
+                    opt_raw = attrs.latex.get("options", "").strip()
+                    opt_title = _strip_outer_brackets(opt_raw) if opt_raw else ""
+                    body_html = _render_body_blocks(
+                        inner_text,
+                        highlight_re,
+                        latex_mode=latex_mode,
+                        eq_counter=eq_counter,
                     )
+                    if lower_kind == "proof":
+                        title_html = (
+                            _format_inline(opt_title, highlight_re, latex_mode=latex_mode)
+                            if opt_title
+                            else "Proof."
+                        )
+                        card = (
+                            f'<div class="org-proof">'
+                            f'<div class="org-proof-title">{title_html}</div>'
+                            f"{body_html}"
+                            f'<div class="org-proof-qed">∎</div></div>'
+                        )
+                    elif lower_kind in _THEOREM_ENVS:
+                        title_label = html.escape(effective_kind.title(), quote=False)
+                        if opt_title:
+                            opt_html = _format_inline(opt_title, highlight_re, latex_mode=latex_mode)
+                            title_label = f"{title_label} ({opt_html})"
+                        card = (
+                            f'<div class="org-theorem">'
+                            f'<div class="org-theorem-title">{title_label}</div>'
+                            f"{body_html}</div>"
+                        )
+                    else:
+                        title_label = html.escape(effective_kind.title(), quote=False)
+                        if opt_title:
+                            opt_html = _format_inline(opt_title, highlight_re, latex_mode=latex_mode)
+                            title_label = f"{title_label} ({opt_html})"
+                        card = (
+                            f'<div class="org-callout">'
+                            f'<div class="org-callout-title">{title_label}</div>'
+                            f"{body_html}</div>"
+                        )
                     out.append(
-                        f'<div class="org-callout">'
-                        f'<div class="org-callout-title">{label_html}</div>{b_html}</div>'
+                        _wrap_with_attrs_and_caption(
+                            card, attrs, highlight_re, latex_mode
+                        )
                     )
                 idx = end_idx + 1
                 continue
@@ -817,13 +1214,18 @@ def _render_body_blocks(
             stripped = line.strip()
             if stripped.startswith(r"\["):
                 if stripped.endswith(r"\]") and len(stripped) >= 4:
+                    attrs = pending
+                    pending = AffiliatedAttrs()
+                    rendered = render_math_block(
+                        stripped[2:-2],
+                        env=None,
+                        latex_mode=latex_mode,
+                        eq_counter=eq_counter,
+                        highlight_re=highlight_re,
+                    )
                     out.append(
-                        render_math_block(
-                            stripped[2:-2],
-                            env=None,
-                            latex_mode=latex_mode,
-                            eq_counter=eq_counter,
-                            highlight_re=highlight_re,
+                        _wrap_with_attrs_and_caption(
+                            rendered, attrs, highlight_re, latex_mode
                         )
                     )
                     idx += 1
@@ -835,15 +1237,20 @@ def _render_body_blocks(
                             end_idx = scan
                             break
                     if end_idx is not None:
+                        attrs = pending
+                        pending = AffiliatedAttrs()
                         block_text = "\n".join(lines[idx : end_idx + 1]).strip()
                         inner_tex = block_text[2:-2]
+                        rendered = render_math_block(
+                            inner_tex,
+                            env=None,
+                            latex_mode=latex_mode,
+                            eq_counter=eq_counter,
+                            highlight_re=highlight_re,
+                        )
                         out.append(
-                            render_math_block(
-                                inner_tex,
-                                env=None,
-                                latex_mode=latex_mode,
-                                eq_counter=eq_counter,
-                                highlight_re=highlight_re,
+                            _wrap_with_attrs_and_caption(
+                                rendered, attrs, highlight_re, latex_mode
                             )
                         )
                         idx = end_idx + 1
@@ -851,13 +1258,18 @@ def _render_body_blocks(
 
             if stripped.startswith("$$"):
                 if stripped.endswith("$$") and len(stripped) >= 4:
+                    attrs = pending
+                    pending = AffiliatedAttrs()
+                    rendered = render_math_block(
+                        stripped[2:-2],
+                        env=None,
+                        latex_mode=latex_mode,
+                        eq_counter=eq_counter,
+                        highlight_re=highlight_re,
+                    )
                     out.append(
-                        render_math_block(
-                            stripped[2:-2],
-                            env=None,
-                            latex_mode=latex_mode,
-                            eq_counter=eq_counter,
-                            highlight_re=highlight_re,
+                        _wrap_with_attrs_and_caption(
+                            rendered, attrs, highlight_re, latex_mode
                         )
                     )
                     idx += 1
@@ -869,15 +1281,20 @@ def _render_body_blocks(
                             end_idx = scan
                             break
                     if end_idx is not None:
+                        attrs = pending
+                        pending = AffiliatedAttrs()
                         block_text = "\n".join(lines[idx : end_idx + 1]).strip()
                         inner_tex = block_text[2:-2]
+                        rendered = render_math_block(
+                            inner_tex,
+                            env=None,
+                            latex_mode=latex_mode,
+                            eq_counter=eq_counter,
+                            highlight_re=highlight_re,
+                        )
                         out.append(
-                            render_math_block(
-                                inner_tex,
-                                env=None,
-                                latex_mode=latex_mode,
-                                eq_counter=eq_counter,
-                                highlight_re=highlight_re,
+                            _wrap_with_attrs_and_caption(
+                                rendered, attrs, highlight_re, latex_mode
                             )
                         )
                         idx = end_idx + 1
@@ -903,6 +1320,8 @@ def _render_body_blocks(
                     if end_idx is not None:
                         break
                 if end_idx is not None:
+                    attrs = pending
+                    pending = AffiliatedAttrs()
                     open_end = env_match.end()
                     if end_idx == idx:
                         inner_tex = line[open_end:end_pos]
@@ -912,48 +1331,146 @@ def _render_body_blocks(
                         last_part = lines[end_idx][:end_pos]
                         inner_tex = "\n".join([first_part, *middle, last_part])
                     if env_name in IS_MATH_ENV:
-                        out.append(
-                            render_math_block(
-                                inner_tex,
-                                env=env_name,
-                                latex_mode=latex_mode,
-                                eq_counter=eq_counter,
-                                highlight_re=highlight_re,
-                            )
+                        rendered = render_math_block(
+                            inner_tex,
+                            env=env_name,
+                            latex_mode=latex_mode,
+                            eq_counter=eq_counter,
+                            highlight_re=highlight_re,
                         )
                     else:
                         raw_env = "\n".join(lines[idx : end_idx + 1])
                         code_html = _highlight_text_node(raw_env, highlight_re)
                         label_html = html.escape(f"latex ({env_name})", quote=False)
-                        out.append(
+                        rendered = (
                             f'<div class="org-code-card">'
                             f'<div class="org-code-lang">{label_html}</div>'
                             f'<pre class="org-code"><code>{code_html}</code></pre></div>'
                         )
+                    out.append(
+                        _wrap_with_attrs_and_caption(
+                            rendered, attrs, highlight_re, latex_mode
+                        )
+                    )
                     idx = end_idx + 1
                     continue
 
-        # Org tables
+        # Org tables (including #+ATTR_LaTeX :mode math / matrix & chained tables)
         if _TABLE_LINE_RE.match(line):
+            attrs = pending
+            pending = AffiliatedAttrs()
             table_lines: list[str] = []
             while idx < total and _TABLE_LINE_RE.match(lines[idx]):
                 table_lines.append(lines[idx])
                 idx += 1
-            out.append(_render_table(table_lines, highlight_re, latex_mode=latex_mode))
+
+            if latex_mode != "off" and _is_math_table_attrs(attrs.latex):
+                data_rows = extract_table_data_rows(table_lines, _TABLE_SEP_RE)
+                tex_parts = [table_rows_to_latex(data_rows, attrs.latex)]
+                # Combine chained math tables (Org Manual §13.10.5).
+                while idx < total:
+                    scan = idx
+                    next_latex: dict[str, str] = {}
+                    saw_caption = False
+                    while (
+                        scan < total
+                        and not _BEGIN_BLOCK_RE.match(lines[scan])
+                        and not _END_BLOCK_RE.match(lines[scan])
+                    ):
+                        next_aff = _AFFILIATED_LINE_RE.match(lines[scan])
+                        if not next_aff:
+                            break
+                        nkw = next_aff.group(1).upper()
+                        nval = next_aff.group(2).strip()
+                        if nkw == "ATTR_LATEX":
+                            next_latex.update(parse_org_plist(nval))
+                        elif nkw == "CAPTION":
+                            saw_caption = True
+                        scan += 1
+                    if (
+                        next_latex
+                        and not saw_caption
+                        and _is_math_table_attrs(next_latex)
+                        and scan < total
+                        and _TABLE_LINE_RE.match(lines[scan])
+                    ):
+                        extra_lines: list[str] = []
+                        while scan < total and _TABLE_LINE_RE.match(lines[scan]):
+                            extra_lines.append(lines[scan])
+                            scan += 1
+                        extra_rows = extract_table_data_rows(extra_lines, _TABLE_SEP_RE)
+                        tex_parts.append(table_rows_to_latex(extra_rows, next_latex))
+                        idx = scan
+                    else:
+                        break
+                combined_tex = " ".join(tex_parts)
+                if attrs.latex.get("mode", "").strip().lower() == "inline-math":
+                    rendered = render_math_span(
+                        combined_tex,
+                        display=False,
+                        latex_mode=latex_mode,
+                        highlight_re=highlight_re,
+                    )
+                else:
+                    rendered = render_math_block(
+                        combined_tex,
+                        env=None,
+                        latex_mode=latex_mode,
+                        eq_counter=eq_counter,
+                        highlight_re=highlight_re,
+                    )
+                out.append(
+                    _wrap_with_attrs_and_caption(
+                        rendered, attrs, highlight_re, latex_mode
+                    )
+                )
+            else:
+                table_caption = attrs.caption or attrs.latex.get("caption")
+                out.append(
+                    _render_table(
+                        table_lines,
+                        highlight_re,
+                        latex_mode=latex_mode,
+                        latex_attrs=attrs.latex,
+                        caption=table_caption,
+                    )
+                )
             continue
 
         # Lists & checklists
         if _LIST_ITEM_RE.match(line):
+            attrs = pending
+            pending = AffiliatedAttrs()
             list_lines: list[str] = []
             while idx < total and _LIST_ITEM_RE.match(lines[idx]):
                 list_lines.append(lines[idx])
                 idx += 1
-            out.append(_render_list_block(list_lines, highlight_re, latex_mode=latex_mode))
+            rendered = _render_list_block(
+                list_lines,
+                highlight_re,
+                latex_mode=latex_mode,
+                latex_attrs=attrs.latex,
+            )
+            out.append(
+                _wrap_with_attrs_and_caption(
+                    rendered, attrs, highlight_re, latex_mode
+                )
+            )
             continue
 
         # Horizontal rule
         if _HR_RE.match(line):
-            out.append('<hr class="org-hr">')
+            attrs = pending
+            pending = AffiliatedAttrs()
+            hr_styles: list[str] = []
+            hr_width = latex_dim_to_css(attrs.latex.get("width"))
+            if hr_width:
+                hr_styles.append(f"width:{hr_width}")
+            hr_thick = latex_dim_to_css(attrs.latex.get("thickness"))
+            if hr_thick:
+                hr_styles.append(f"border-top-width:{hr_thick}")
+            hr_style_attr = f' style="{";".join(hr_styles)}"' if hr_styles else ""
+            out.append(f'<hr class="org-hr"{hr_style_attr}>')
             idx += 1
             continue
 
@@ -962,6 +1479,51 @@ def _render_body_blocks(
             out.append(
                 f'<div class="org-comment">'
                 f"{_format_inline(line, highlight_re, latex_mode=latex_mode)}</div>"
+            )
+            idx += 1
+            continue
+
+        # Regular text / link / figure line (with optional #+ATTR_LaTeX)
+        if not pending.is_empty():
+            attrs = pending
+            pending = AffiliatedAttrs()
+            if latex_mode != "off" and _is_math_table_attrs(attrs.latex):
+                math_lines = [line]
+                idx += 1
+                while idx < total and _is_plain_prose_line(lines[idx]):
+                    math_lines.append(lines[idx])
+                    idx += 1
+                raw_math = "\n".join(math_lines)
+                env_override = attrs.latex.get("environment", "").strip() or None
+                if attrs.latex.get("mode", "").strip().lower() == "inline-math":
+                    rendered = render_math_span(
+                        raw_math,
+                        display=False,
+                        latex_mode=latex_mode,
+                        highlight_re=highlight_re,
+                    )
+                else:
+                    rendered = render_math_block(
+                        raw_math,
+                        env=env_override,
+                        latex_mode=latex_mode,
+                        eq_counter=eq_counter,
+                        highlight_re=highlight_re,
+                    )
+                out.append(
+                    _wrap_with_attrs_and_caption(
+                        rendered, attrs, highlight_re, latex_mode
+                    )
+                )
+                continue
+            rendered = (
+                f'<div class="org-text">'
+                f"{_format_inline(line, highlight_re, latex_mode=latex_mode)}</div>"
+            )
+            out.append(
+                _wrap_with_attrs_and_caption(
+                    rendered, attrs, highlight_re, latex_mode
+                )
             )
             idx += 1
             continue
@@ -1778,6 +2340,95 @@ mtable.org-math-align > mtr > mtd:nth-child(even) {
 mtable.org-math-cases > mtr > mtd {
   text-align: left;
   padding-right: 0.6em;
+}
+.org-attr-box {
+  margin: 6px 0;
+}
+.org-caption {
+  font-size: 12px;
+  color: #4b5563;
+  text-align: center;
+  margin-top: 4px;
+  font-style: italic;
+}
+table.org-table > caption {
+  caption-side: bottom;
+  font-size: 12px;
+  color: #4b5563;
+  padding-top: 4px;
+  font-style: italic;
+}
+.org-align-center {
+  margin-left: auto;
+  margin-right: auto;
+  text-align: center;
+}
+.org-align-left {
+  margin-left: 0;
+  margin-right: auto;
+}
+.org-float-left {
+  float: left;
+  margin-right: 12px;
+}
+.org-float-right {
+  float: right;
+  margin-left: 12px;
+}
+.org-table-booktabs {
+  border-collapse: collapse;
+  border-top: 2px solid #374151;
+  border-bottom: 2px solid #374151;
+}
+.org-table-booktabs th, .org-table-booktabs td {
+  border-left: none;
+  border-right: none;
+  border-top: none;
+  border-bottom: 1px solid #e5e7eb;
+}
+.org-table-booktabs thead th {
+  border-bottom: 1.5px solid #4b5563;
+}
+.org-table-vlines th, .org-table-vlines td {
+  border: 1px solid #9ca3af;
+}
+.org-theorem {
+  border: 1px solid #cbd5e1;
+  border-left: 3px solid #0f766e;
+  background: #f8fafc;
+  border-radius: 5px;
+  padding: 7px 10px;
+  margin: 6px 0;
+}
+.org-theorem-title {
+  font-weight: 700;
+  color: #0f172a;
+  margin-bottom: 3px;
+}
+.org-proof {
+  border-left: 3px solid #94a3b8;
+  background: #fcfcfd;
+  padding: 6px 10px;
+  margin: 6px 0;
+}
+.org-proof-title {
+  font-style: italic;
+  font-weight: 600;
+  color: #334155;
+  margin-bottom: 3px;
+}
+.org-proof-qed {
+  text-align: right;
+  font-size: 13px;
+  color: #475569;
+  line-height: 1;
+}
+.org-list-inline {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  list-style-position: inside;
+  padding-left: 4px;
 }
 """
 

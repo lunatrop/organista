@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import re
+from dataclasses import dataclass, field
 from typing import Callable
 
 from organista.org_parser import OrgDocument
@@ -1501,3 +1502,277 @@ def stash_inline_latex(
     working = _ESCAPED_DOLLAR_RE.sub(_sub_escaped_dollar, working)
     working = _ORG_ENTITY_RE.sub(_sub_entity, working)
     return working
+
+
+# --- #+ATTR_LaTeX & affiliated keyword helpers ---
+
+_PLIST_KEY_RE = re.compile(r":([A-Za-z0-9_-]+)")
+_LEGACY_KV_RE = re.compile(r"([A-Za-z0-9_-]+)\s*=\s*(\S+)")
+_REL_TEX_DIM_RE = re.compile(
+    r"^\s*(\d*\.?\d+)?\s*\\(?:textwidth|linewidth|columnwidth|hsize|paperwidth)\s*$"
+)
+_EXPLICIT_DIM_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(pt|px|cm|mm|in|em|rem|ex|%)\s*$")
+_STAR_REPEAT_RE = re.compile(r"\*\{(\d+)\}\{([^{}]*)\}")
+_TBLR_COLSPEC_RE = re.compile(r"colspec\s*=\s*\{([^{}]*)\}", re.IGNORECASE)
+_TBLR_COL_OVERRIDE_RE = re.compile(r"column\{(\d+)\}\s*=\s*\{([^{}]*)\}", re.IGNORECASE)
+
+_LATEX_FONT_SIZES: dict[str, str] = {
+    "tiny": "10px",
+    "scriptsize": "11px",
+    "footnotesize": "12px",
+    "small": "13px",
+    "normalsize": "14px",
+    "large": "16px",
+    "Large": "18px",
+    "LARGE": "20px",
+    "huge": "22px",
+    "Huge": "24px",
+}
+
+
+@dataclass
+class AffiliatedAttrs:
+    """Accumulated affiliated keywords (#+ATTR_LaTeX, #+CAPTION, #+NAME) for the next block."""
+
+    latex: dict[str, str] = field(default_factory=dict)
+    caption: str | None = None
+    name: str | None = None
+
+    def is_empty(self) -> bool:
+        """Return True when no affiliated attributes or captions are attached."""
+        return not self.latex and not self.caption and not self.name
+
+
+def parse_org_plist(raw: str) -> dict[str, str]:
+    """Parse an Org #+ATTR_LaTeX plist line (depth-aware) with Org <8 key=val fallback."""
+    keys: list[tuple[int, int, str]] = []
+    in_quote = False
+    paren_depth = 0
+    bracket_depth = 0
+    brace_depth = 0
+    i = 0
+    length = len(raw)
+
+    while i < length:
+        ch = raw[i]
+        if in_quote:
+            if ch == "\\" and i + 1 < length:
+                i += 2
+                continue
+            if ch == '"':
+                in_quote = False
+            i += 1
+            continue
+
+        if ch == "\\" and i + 1 < length:
+            i += 2
+            continue
+        if ch == '"':
+            in_quote = True
+            i += 1
+            continue
+        if ch == "(":
+            paren_depth += 1
+            i += 1
+            continue
+        if ch == ")":
+            paren_depth = max(0, paren_depth - 1)
+            i += 1
+            continue
+        if ch == "[":
+            bracket_depth += 1
+            i += 1
+            continue
+        if ch == "]":
+            bracket_depth = max(0, bracket_depth - 1)
+            i += 1
+            continue
+        if ch == "{":
+            brace_depth += 1
+            i += 1
+            continue
+        if ch == "}":
+            brace_depth = max(0, brace_depth - 1)
+            i += 1
+            continue
+
+        if (
+            ch == ":"
+            and paren_depth == 0
+            and bracket_depth == 0
+            and brace_depth == 0
+            and (i == 0 or raw[i - 1].isspace())
+        ):
+            match = _PLIST_KEY_RE.match(raw, i)
+            if match:
+                end = match.end()
+                if end == length or raw[end].isspace():
+                    keys.append((i, end, match.group(1).lower()))
+                    i = end
+                    continue
+        i += 1
+
+    result: dict[str, str] = {}
+    if keys:
+        for idx, (_start, end, key) in enumerate(keys):
+            next_start = keys[idx + 1][0] if idx + 1 < len(keys) else length
+            val = raw[end:next_start].strip()
+            if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+                val = val[1:-1].replace('\\"', '"')
+            result[key] = val
+        return result
+
+    # Legacy Org <8 fallback (e.g. align=|l|c|r|)
+    for match in _LEGACY_KV_RE.finditer(raw):
+        result[match.group(1).lower()] = match.group(2).strip()
+    return result
+
+
+def latex_dim_to_css(raw: str | None) -> str | None:
+    """Convert safe LaTeX dimensions (e.g. 0.8\\textwidth, 5cm, 0.8pt) to CSS lengths."""
+    if not raw:
+        return None
+    rel_match = _REL_TEX_DIM_RE.match(raw)
+    if rel_match:
+        factor_str = rel_match.group(1)
+        factor = float(factor_str) if factor_str else 1.0
+        pct = max(5.0, min(100.0, factor * 100.0))
+        return f"{pct:g}%"
+    exp_match = _EXPLICIT_DIM_RE.match(raw)
+    if exp_match:
+        return f"{exp_match.group(1)}{exp_match.group(2)}"
+    return None
+
+
+def latex_fontsize_to_css(raw: str | None) -> str | None:
+    """Convert LaTeX font size switches (e.g. \\small, footnotesize) to CSS font-size."""
+    if not raw:
+        return None
+    token = raw.strip().strip("{}").lstrip("\\").strip()
+    return _LATEX_FONT_SIZES.get(token)
+
+
+def _strip_brace_groups(text: str) -> str:
+    """Remove balanced {...} groups from a LaTeX tabular column specification."""
+    out: list[str] = []
+    depth = 0
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch == "\\" and i + 1 < len(text):
+            if depth == 0:
+                out.append(ch)
+                out.append(text[i + 1])
+            i += 2
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth = max(0, depth - 1)
+        elif depth == 0:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def parse_latex_table_align(raw: str | None) -> tuple[list[str], bool]:
+    """Parse LaTeX tabular/tabularray :align specs into (alignments, has_vlines)."""
+    if not raw or not raw.strip():
+        return [], False
+
+    raw_str = raw.strip()
+    has_vlines = "vlines" in raw_str.lower()
+    colspec = raw_str
+
+    tblr_spec = _TBLR_COLSPEC_RE.search(raw_str)
+    if tblr_spec:
+        colspec = tblr_spec.group(1)
+
+    def _expand_star(match: re.Match[str]) -> str:
+        count = min(int(match.group(1)), 50)
+        return match.group(2) * count
+
+    for _ in range(5):
+        expanded = _STAR_REPEAT_RE.sub(_expand_star, colspec)
+        if expanded == colspec:
+            break
+        colspec = expanded
+
+    stripped = _strip_brace_groups(colspec)
+    if "|" in stripped:
+        has_vlines = True
+
+    alignments: list[str] = []
+    # Skip tabularray key=value settings if no colspec={...} was present.
+    if tblr_spec or ("=" not in raw_str and "," not in raw_str):
+        i = 0
+        while i < len(stripped):
+            ch = stripped[i]
+            if ch in ("@", "!", ">", "<"):
+                i += 1
+                continue
+            if ch in ("l", "p", "m", "b", "X"):
+                alignments.append("left")
+            elif ch == "c":
+                alignments.append("center")
+            elif ch in ("r", "S", "d"):
+                alignments.append("right")
+            i += 1
+
+    # Apply tabularray column{k}={l|c|r} or column{k}={halign=l} overrides.
+    for match in _TBLR_COL_OVERRIDE_RE.finditer(raw_str):
+        col_idx = int(match.group(1)) - 1
+        if col_idx < 0 or col_idx >= 50:
+            continue
+        spec_val = match.group(2).strip().lower()
+        halign_m = re.search(r"halign\s*=\s*([lcr])", spec_val)
+        align_ch = halign_m.group(1) if halign_m else (spec_val if spec_val in ("l", "c", "r") else None)
+        if align_ch is None:
+            continue
+        mapped = {"l": "left", "c": "center", "r": "right"}[align_ch]
+        while len(alignments) <= col_idx:
+            alignments.append("left")
+        alignments[col_idx] = mapped
+
+    return alignments, has_vlines
+
+
+def extract_table_data_rows(rows: list[str], sep_re: re.Pattern[str]) -> list[list[str]]:
+    """Extract non-separator data rows from Org pipe-table lines."""
+    data_rows: list[list[str]] = []
+    for line in rows:
+        if sep_re.match(line):
+            continue
+        stripped = line.strip()
+        if stripped.startswith("|"):
+            stripped = stripped[1:]
+        if stripped.endswith("|"):
+            stripped = stripped[:-1]
+        data_rows.append([cell.strip() for cell in stripped.split("|")])
+    return data_rows
+
+
+def table_rows_to_latex(data_rows: list[list[str]], attrs: dict[str, str]) -> str:
+    """Convert Org table rows and #+ATTR_LaTeX math attributes to a LaTeX math expression."""
+    env = attrs.get("environment", "").strip()
+    align_raw = attrs.get("align", "").strip()
+    if not env:
+        env = "array" if align_raw else "matrix"
+
+    body = " \\\\\n".join(" & ".join(row) for row in data_rows)
+    math_args = attrs.get("math-arguments", "").strip()
+    if env == "array" and not math_args:
+        aligns, _ = parse_latex_table_align(align_raw)
+        max_cols = max((len(row) for row in data_rows), default=0)
+        if aligns:
+            colspec = "".join({"left": "l", "center": "c", "right": "r"}[a] for a in aligns)
+        else:
+            colspec = "c" * max(max_cols, 1)
+        math_args = f"{{{colspec}}}"
+
+    inner = f"\\begin{{{env}}}{math_args}\n{body}\n\\end{{{env}}}"
+    prefix = attrs.get("math-prefix", "").strip()
+    suffix = attrs.get("math-suffix", "").strip()
+    parts = [part for part in (prefix, inner, suffix) if part]
+    return " ".join(parts)
+
