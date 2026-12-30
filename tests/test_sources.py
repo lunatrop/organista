@@ -1,15 +1,22 @@
-"""Tests for iCloudDriveSource and GoogleDriveSource."""
+"""Tests for iCloudDriveSource, PickedOrgFilesStore, and GoogleDriveSource."""
 
 from __future__ import annotations
 
 import io
 import json
+import time
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
-from organista.sources import GoogleDriveSource, ICloudDriveSource
+from organista.gdrive_auth import (
+    GoogleAuthRequiredError,
+    GoogleAuthStore,
+    OAuthClientConfig,
+    OAuthTokenSet,
+)
+from organista.sources import GoogleDriveSource, ICloudDriveSource, PickedOrgFilesStore
 
 
 def test_icloud_source_lists_and_reads_org_files(tmp_path: Path) -> None:
@@ -29,10 +36,15 @@ def test_icloud_source_lists_and_reads_org_files(tmp_path: Path) -> None:
     assert source.read_org_file(entries[0].identifier) == "* TODO Inbox item\n"
 
 
-def test_google_drive_source_requires_token(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_google_drive_source_requires_token(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.delenv("ORGANISTA_GDRIVE_TOKEN", raising=False)
-    source = GoogleDriveSource(access_token=None)
-    with pytest.raises(RuntimeError, match="Missing Google Drive OAuth2 access token"):
+    store = GoogleAuthStore(config_dir=tmp_path, use_keychain=False)
+    source = GoogleDriveSource(access_token=None, auth_store=store)
+    assert not source.is_authenticated
+    with pytest.raises(GoogleAuthRequiredError, match="Not signed in to Google Drive"):
         source.list_org_files()
 
 
@@ -53,6 +65,7 @@ def test_google_drive_source_lists_and_reads_with_mock_http() -> None:
         return io.BytesIO(list_payload)
 
     source = GoogleDriveSource(access_token="test-token")
+    assert source.is_authenticated
     with patch("urllib.request.urlopen", side_effect=fake_urlopen):
         entries = source.list_org_files()
         assert len(entries) == 1
@@ -60,3 +73,61 @@ def test_google_drive_source_lists_and_reads_with_mock_http() -> None:
         assert entries[0].identifier == "file-1"
         content = source.read_org_file("file-1")
         assert content == "* TODO From Drive\n"
+
+
+def test_google_drive_source_auto_refreshes_expired_token(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("ORGANISTA_GDRIVE_TOKEN", raising=False)
+    store = GoogleAuthStore(config_dir=tmp_path, use_keychain=False)
+    store.save_client_config(OAuthClientConfig(client_id="cid", client_secret="csec"))
+    store.save_tokens(
+        OAuthTokenSet(
+            access_token="expired-token",
+            refresh_token="refresh-123",
+            expires_at=time.time() - 10,
+        )
+    )
+
+    list_payload = json.dumps(
+        {"files": [{"id": "drive-1", "name": "agenda.org", "modifiedTime": "2026-12-30T00:00:00Z"}]}
+    ).encode("utf-8")
+    refresh_payload = json.dumps(
+        {"access_token": "fresh-token", "expires_in": 3600}
+    ).encode("utf-8")
+
+    def fake_urlopen(req, timeout=15.0):
+        if "oauth2.googleapis.com/token" in req.full_url:
+            return io.BytesIO(refresh_payload)
+        assert req.headers["Authorization"] == "Bearer fresh-token"
+        return io.BytesIO(list_payload)
+
+    source = GoogleDriveSource(auth_store=store)
+    with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        entries = source.list_org_files()
+
+    assert [e.name for e in entries] == ["agenda.org"]
+    updated = store.load_tokens()
+    assert updated is not None
+    assert updated.access_token == "fresh-token"
+    assert updated.refresh_token == "refresh-123"
+
+
+def test_picked_org_files_store(tmp_path: Path) -> None:
+    incoming = tmp_path / "incoming"
+    incoming.mkdir()
+    src = incoming / "tasks.org"
+    src.write_text("* TODO Picked task\n", encoding="utf-8")
+
+    store = PickedOrgFilesStore(cache_dir=tmp_path / "cache")
+    assert store.list_org_files() == []
+
+    entry = store.import_file(src)
+    assert entry.name == "tasks.org"
+    assert entry.source == PickedOrgFilesStore.SOURCE_LABEL
+    assert entry.modified_time is not None
+
+    listed = store.list_org_files()
+    assert [e.name for e in listed] == ["tasks.org"]
+    assert store.read_org_file(listed[0].identifier) == "* TODO Picked task\n"

@@ -10,3 +10,8 @@ venv/
 dist/
 build/
 .env
+credentials.json
+gdrive_credentials.json
+client_secret*.json
+.organista/
+

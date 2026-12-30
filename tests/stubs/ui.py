@@ -18,11 +18,31 @@ class View:
         for key, value in kwargs.items():
             setattr(self, key, value)
 
+    @property
+    def width(self) -> float:
+        return self.frame[2]
+
+    @property
+    def height(self) -> float:
+        return self.frame[3]
+
     def add_subview(self, view: View) -> None:
         self.subviews.append(view)
 
     def present(self, style: str = "default") -> None:
         pass
+
+
+class Button(View):
+    def __init__(self, title: str = "", action=None, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.title = title
+        self.action = action
+        self.tint_color = None
+        self.corner_radius = 0
+        self.border_width = 0
+        self.border_color = None
+        self.font = None
 
 
 class SegmentedControl(View):
@@ -65,3 +85,7 @@ class TextView(View):
         self.text = ""
         self.editable = True
         self.font = None
+
+
+def in_background(fn):
+    return fn
