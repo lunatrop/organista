@@ -79,7 +79,7 @@ def format_document_summary(doc: OrgDocument) -> str:
         todo = f"[{heading.todo}] " if heading.todo else ""
         prio = f"(#{heading.priority}) " if heading.priority else ""
         tags = f"  :{':'.join(heading.tags)}:" if heading.tags else ""
-        lines.append(f"{indent}{'*' * heading.level} {todo}{prio}{heading.title}{tags}")
+        lines.append(f"{indent}{todo}{prio}{heading.title}{tags}")
         if heading.scheduled or heading.deadline:
             sched = f"SCHEDULED: {heading.scheduled} " if heading.scheduled else ""
             dead = f"DEADLINE: {heading.deadline}" if heading.deadline else ""

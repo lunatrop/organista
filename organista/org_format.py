@@ -1601,8 +1601,7 @@ def _render_heading_header(
     show_breadcrumb: bool = False,
     latex_mode: str = "mathml",
 ) -> str:
-    stars_text = "*" * heading.level
-    parts = [f'<span class="org-stars">{stars_text}</span>']
+    parts: list[str] = []
 
     if heading.todo:
         todo_cls = _todo_css_class(heading.todo, heading.is_done_state)
@@ -1922,12 +1921,13 @@ body.wrap-off .org-table th {
 .org-summary::-webkit-details-marker {
   display: none;
 }
-details.org-node > summary.org-summary .org-stars::before {
+details.org-node > summary.org-summary .org-head-left::before {
   content: "▸ ";
   font-size: 11px;
   color: #64748b;
+  margin-right: 2px;
 }
-details.org-node[open] > summary.org-summary .org-stars::before {
+details.org-node[open] > summary.org-summary .org-head-left::before {
   content: "▾ ";
 }
 .org-leaf-head {
@@ -1942,12 +1942,6 @@ details.org-node[open] > summary.org-summary .org-stars::before {
 .org-head-left {
   min-width: 0;
   flex: 1 1 auto;
-}
-.org-stars {
-  color: #94a3b8;
-  font-family: Menlo, "Courier New", monospace;
-  font-size: 12px;
-  margin-right: 4px;
 }
 .org-node.level-1 > .org-summary .org-title,
 .org-node.level-1 > div > .org-summary-main .org-title {

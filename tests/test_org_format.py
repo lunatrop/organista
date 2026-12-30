@@ -207,3 +207,13 @@ def test_orgzly_structured_queries_and_filter_mode() -> None:
     res_none = render_org_html(doc, search_query="zzznomatch", filter_headings=True, today=TODAY)
     assert res_none.matched_headings == 0
     assert "No headings match" in res_none.html
+
+
+def test_headings_render_without_asterisks() -> None:
+    doc = parse_org("* Top Level\n** Nested Heading\nBody text\n")
+    html = render_org_html(doc, today=TODAY).html
+    assert "org-stars" not in html
+    assert '<div class="org-head-left"><span class="org-title">Top Level</span></div>' in html
+    assert '<div class="org-head-left"><span class="org-title">Nested Heading</span></div>' in html
+    assert "summary.org-summary .org-head-left::before" in html
+
