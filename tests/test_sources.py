@@ -209,7 +209,7 @@ def test_google_drive_list_subfolders_resolves_shortcuts() -> None:
     ]
 
 
-def test_google_drive_list_directory_contents_sorts_folders_first() -> None:
+def test_google_drive_list_directory_contents_sorts_files_first_without_name_filter() -> None:
     payload = json.dumps(
         {
             "files": [
@@ -220,6 +220,14 @@ def test_google_drive_list_directory_contents_sorts_folders_first() -> None:
                     "mimeType": GoogleDriveSource.FOLDER_MIME_TYPE,
                 },
                 {"id": "file-a", "name": "agenda.org", "mimeType": "text/plain"},
+                {"id": "file-arc", "name": "old.org_archive", "mimeType": "text/plain"},
+                {"id": "file-txt", "name": "notes.org.txt", "mimeType": "text/plain"},
+                {
+                    "id": "file-ext",
+                    "name": "Journal",
+                    "mimeType": "text/plain",
+                    "fileExtension": "org",
+                },
                 {"id": "file-bad", "name": "readme.txt", "mimeType": "text/plain"},
                 {
                     "id": "dir-a",
@@ -230,13 +238,67 @@ def test_google_drive_list_directory_contents_sorts_folders_first() -> None:
         }
     ).encode("utf-8")
 
-    source = GoogleDriveSource(access_token="tok")
-    with patch("urllib.request.urlopen", return_value=io.BytesIO(payload)):
-        entries = source.list_directory_contents("root")
+    captured_queries: list[str] = []
 
-    assert [(e.name, e.is_folder) for e in entries] == [
+    def fake_urlopen(req, timeout=15.0):
+        import urllib.parse
+
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(req.full_url).query)
+        captured_queries.append(query["q"][0])
+        assert query["pageSize"] == ["1000"]
+        return io.BytesIO(payload)
+
+    source = GoogleDriveSource(access_token="tok")
+    with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        entries = source.list_directory_contents("root")
+        inspected_entries, skipped = source.inspect_directory("root", include_non_org=False)
+        all_entries, all_skipped = source.inspect_directory("root", include_non_org=True)
+
+    for q in captured_queries:
+        assert "name contains '.org'" not in q
+        assert "'root' in parents" in q
+        assert "trashed = false" in q
+
+    expected_org_first = [
+        ("agenda.org", False),
+        ("Journal", False),
+        ("notes.org.txt", False),
+        ("old.org_archive", False),
+        ("zebra.org", False),
         ("Archive", True),
         ("Projects", True),
-        ("agenda.org", False),
-        ("zebra.org", False),
     ]
+    assert [(e.name, e.is_folder) for e in entries] == expected_org_first
+    assert [(e.name, e.is_folder) for e in inspected_entries] == expected_org_first
+    assert skipped == 1
+
+    assert all_skipped == 0
+    assert any(e.name == "readme.txt" and not e.is_folder for e in all_entries)
+
+
+def test_google_drive_read_org_file_falls_back_to_export_for_google_docs() -> None:
+    import urllib.error
+
+    calls: list[str] = []
+
+    def fake_urlopen(req, timeout=15.0):
+        calls.append(req.full_url)
+        if "alt=media" in req.full_url:
+            raise urllib.error.HTTPError(
+                url=req.full_url,
+                code=403,
+                msg="Forbidden",
+                hdrs=None,  # type: ignore[arg-type]
+                fp=io.BytesIO(
+                    b'{"error":{"errors":[{"reason":"fileNotDownloadable"}]}}'
+                ),
+            )
+        assert "/export?mimeType=text%2Fplain" in req.full_url
+        return io.BytesIO(b"* TODO Exported from Docs\n")
+
+    source = GoogleDriveSource(access_token="tok")
+    with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        text = source.read_org_file("doc-123")
+
+    assert text == "* TODO Exported from Docs\n"
+    assert len(calls) == 2

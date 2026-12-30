@@ -44,7 +44,7 @@ def _mock_drive_urlopen(tree: dict[str, list[dict[str, object]]], file_contents:
                 parent_id = candidate
                 break
         items = tree.get(parent_id, [])
-        if "name contains '.org'" not in query:
+        if "mimeType = 'application/vnd.google-apps.folder'" in query:
             items = [
                 item
                 for item in items
@@ -153,27 +153,32 @@ def test_view_directory_drill_down_and_parent_navigation(tmp_path: Path) -> None
             gdrive_source=GoogleDriveSource(access_token="tok", auth_store=auth_store),
             picked_store=picked_store,
         )
-        folder_cell = view.tableview_cell_for_row(view.table, 0, 0)
+        # Files are listed before folders, and detail pane is hidden until a file is opened
+        assert view.detail_text.hidden is True
+        file_cell = view.tableview_cell_for_row(view.table, 0, 0)
+        assert file_cell.text_label.text == "index.org"
+
+        folder_cell = view.tableview_cell_for_row(view.table, 0, 1)
         assert folder_cell.text_label.text == "📁 org/"
         assert folder_cell.accessory_type == "disclosure_indicator"
 
-        file_cell = view.tableview_cell_for_row(view.table, 0, 1)
-        assert file_cell.text_label.text == "index.org"
-
         # Drill into org/
-        view.tableview_did_select(view.table, 0, 0)
+        view.tableview_did_select(view.table, 0, 1)
         assert [e.name for e in view.entries] == ["..", "tasks.org"]
+        assert view.detail_text.hidden is True
         up_cell = view.tableview_cell_for_row(view.table, 0, 0)
         assert up_cell.text_label.text == "⬅️ .."
 
-        # Open tasks.org
+        # Open tasks.org -> reveals split detail viewer
         view.tableview_did_select(view.table, 0, 1)
+        assert view.detail_text.hidden is False
         assert "# Org Tasks" in view.detail_text.text
         assert "[TODO] Read folder" in view.detail_text.text
 
-        # Navigate back to My Drive
+        # Navigate back to My Drive -> hides detail pane again
         view.tableview_did_select(view.table, 0, 0)
-        assert [e.name for e in view.entries] == ["org", "index.org"]
+        assert view.detail_text.hidden is True
+        assert [e.name for e in view.entries] == ["index.org", "org"]
 
 
 def test_folder_picker_sets_single_and_multiple_roots(tmp_path: Path) -> None:
@@ -200,7 +205,7 @@ def test_folder_picker_sets_single_and_multiple_roots(tmp_path: Path) -> None:
             root_store=root_store,
         )
 
-        # Open picker and select Notes as the only root
+        # Open picker and drill into Notes -> preview .org file is shown
         view._on_roots_tapped(None)
         picker = view.active_picker
         assert isinstance(picker, DriveFolderPickerView)
@@ -208,6 +213,11 @@ def test_folder_picker_sets_single_and_multiple_roots(tmp_path: Path) -> None:
         assert picker.tableview_number_of_sections(picker.table) == 2
 
         picker.tableview_did_select(picker.table, 0, 0)  # Open Notes
+        assert [e.name for e in picker.preview_files] == ["notes.org"]
+        preview_cell = picker.tableview_cell_for_row(picker.table, 0, 1)
+        assert preview_cell.text_label.text == "📄 notes.org"
+        assert "1 .org" in picker.path_label.text
+
         picker._on_only_tapped(None)
         assert view.active_picker is None
         assert [r.folder_id for r in root_store.load_roots()] == ["dir-notes"]
@@ -219,8 +229,40 @@ def test_folder_picker_sets_single_and_multiple_roots(tmp_path: Path) -> None:
         assert picker is not None
         picker.tableview_did_select(picker.table, 0, 1)  # Open Work
         picker._on_add_tapped(None)
-        assert picker.add_button.title == "✓ Remove Folder"
+        assert picker.add_button.title == "✓ Root Added"
         picker._on_done_tapped(None)
 
         assert [r.name for r in root_store.load_roots()] == ["Notes", "Work"]
-        assert [e.name for e in view.entries] == ["Notes", "Work"]
+        assert [e.name for e in view.entries] == [
+            "Notes / notes.org",
+            "Work / work.org",
+            "Notes",
+            "Work",
+        ]
+
+
+def test_view_shows_hidden_non_org_hint_when_folder_has_only_other_files(tmp_path: Path) -> None:
+    auth_store = GoogleAuthStore(config_dir=tmp_path / "auth", use_keychain=False)
+    picked_store = PickedOrgFilesStore(cache_dir=tmp_path / "picked")
+    tree = {
+        "root": [
+            {"id": "f-1", "name": "readme.txt", "mimeType": "text/plain"},
+            {"id": "f-2", "name": "draft.md", "mimeType": "text/markdown"},
+        ],
+    }
+
+    with patch("urllib.request.urlopen", side_effect=_mock_drive_urlopen(tree, {})):
+        view = OrganistaView(
+            gdrive_source=GoogleDriveSource(access_token="tok", auth_store=auth_store),
+            picked_store=picked_store,
+        )
+        assert view.showing_detail is True
+        assert view.detail_text.hidden is False
+        assert "2 non-.org hidden" in view.status_label.text
+        assert "Show All File Types" in view.detail_text.text
+
+        # Toggle show_all_files and refresh
+        view.show_all_files = True
+        view.refresh_files()
+        assert [e.name for e in view.entries] == ["draft.md", "readme.txt"]
+        assert view.detail_text.hidden is True

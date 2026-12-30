@@ -14,6 +14,8 @@ class View:
         self.background_color = None
         self.frame = (0, 0, 100, 100)
         self.flex = ""
+        self.hidden: bool = False
+        self.enabled: bool = True
         self.subviews: list[View] = []
         for key, value in kwargs.items():
             setattr(self, key, value)

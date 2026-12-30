@@ -339,8 +339,9 @@ class GoogleDriveSource:
     def _list_files_paginated(
         self,
         query: str,
-        fields: str = "files(id,name,mimeType,modifiedTime,shortcutDetails)",
+        fields: str = "files(id,name,mimeType,fileExtension,modifiedTime,shortcutDetails)",
         max_pages: int = 5,
+        page_size: int = 1000,
     ) -> list[dict[str, object]]:
         items: list[dict[str, object]] = []
         page_token: str | None = None
@@ -348,7 +349,7 @@ class GoogleDriveSource:
             param_map = {
                 "q": query,
                 "fields": f"nextPageToken,{fields}",
-                "pageSize": "100",
+                "pageSize": str(page_size),
                 "supportsAllDrives": "true",
                 "includeItemsFromAllDrives": "true",
             }
@@ -365,12 +366,20 @@ class GoogleDriveSource:
             page_token = str(next_token)
         return items
 
+    @staticmethod
+    def _is_org_filename(name: str, file_ext: str = "") -> bool:
+        return (
+            name.lower().endswith((".org", ".org_archive", ".org.txt"))
+            or file_ext.lower() == "org"
+        )
+
     def _resolve_drive_item(
         self, item: dict[str, object]
-    ) -> tuple[str, str, str, str | None] | None:
+    ) -> tuple[str, str, str, str, str | None] | None:
         item_id = item.get("id")
         name = item.get("name")
         mime = str(item.get("mimeType", ""))
+        file_ext = str(item.get("fileExtension", ""))
         mtime_raw = item.get("modifiedTime")
         if mime == self.SHORTCUT_MIME_TYPE:
             shortcut = item.get("shortcutDetails")
@@ -380,7 +389,7 @@ class GoogleDriveSource:
         if not item_id or not name:
             return None
         mtime = str(mtime_raw) if mtime_raw else None
-        return (str(item_id), str(name), mime, mtime)
+        return (str(item_id), str(name), mime, file_ext, mtime)
 
     def list_subfolders(self, parent_id: str = "root") -> list[OrgFileEntry]:
         """List direct subfolders (and folder shortcuts) inside parent_id."""
@@ -399,7 +408,7 @@ class GoogleDriveSource:
             resolved = self._resolve_drive_item(item)
             if resolved is None:
                 continue
-            item_id, name, mime, mtime = resolved
+            item_id, name, mime, _file_ext, mtime = resolved
             if mime == self.FOLDER_MIME_TYPE:
                 folders.append(
                     OrgFileEntry(
@@ -413,29 +422,26 @@ class GoogleDriveSource:
         folders.sort(key=lambda entry: entry.name.lower())
         return folders
 
-    def list_directory_contents(self, folder_id: str = "root") -> list[OrgFileEntry]:
-        """List subfolders (first) and .org files inside folder_id."""
+    def inspect_directory(
+        self,
+        folder_id: str = "root",
+        include_non_org: bool = False,
+    ) -> tuple[list[OrgFileEntry], int]:
+        """List matching files (first) and subfolders inside folder_id, plus skipped count."""
         if folder_id == self.SHARED_WITH_ME_ID:
-            query = (
-                f"trashed = false and sharedWithMe = true "
-                f"and (mimeType = '{self.FOLDER_MIME_TYPE}' or name contains '.org')"
-            )
+            query = "trashed = false and sharedWithMe = true"
         else:
             escaped = self._escape_query_value(folder_id)
-            query = (
-                f"trashed = false and '{escaped}' in parents "
-                f"and (mimeType = '{self.FOLDER_MIME_TYPE}' "
-                f"or mimeType = '{self.SHORTCUT_MIME_TYPE}' "
-                f"or name contains '.org')"
-            )
+            query = f"trashed = false and '{escaped}' in parents"
         raw_items = self._list_files_paginated(query)
-        folders: list[OrgFileEntry] = []
         org_files: list[OrgFileEntry] = []
+        folders: list[OrgFileEntry] = []
+        skipped_files = 0
         for item in raw_items:
             resolved = self._resolve_drive_item(item)
             if resolved is None:
                 continue
-            item_id, name, mime, mtime = resolved
+            item_id, name, mime, file_ext, mtime = resolved
             if mime == self.FOLDER_MIME_TYPE:
                 folders.append(
                     OrgFileEntry(
@@ -446,7 +452,7 @@ class GoogleDriveSource:
                         is_folder=True,
                     )
                 )
-            elif name.lower().endswith(".org"):
+            elif include_non_org or self._is_org_filename(name, file_ext):
                 org_files.append(
                     OrgFileEntry(
                         name=name,
@@ -456,9 +462,23 @@ class GoogleDriveSource:
                         is_folder=False,
                     )
                 )
-        folders.sort(key=lambda entry: entry.name.lower())
+            else:
+                skipped_files += 1
         org_files.sort(key=lambda entry: entry.name.lower())
-        return folders + org_files
+        folders.sort(key=lambda entry: entry.name.lower())
+        return org_files + folders, skipped_files
+
+    def list_directory_contents(
+        self,
+        folder_id: str = "root",
+        include_non_org: bool = False,
+    ) -> list[OrgFileEntry]:
+        """List .org files (first) and subfolders inside folder_id."""
+        entries, _skipped = self.inspect_directory(
+            folder_id=folder_id,
+            include_non_org=include_non_org,
+        )
+        return entries
 
     def list_org_files(self) -> list[OrgFileEntry]:
         q_parts = ["trashed = false", "name contains '.org'"]
@@ -486,8 +506,12 @@ class GoogleDriveSource:
         ]
 
     def read_org_file(self, identifier: str) -> str:
-        url = (
-            f"{self.DRIVE_API_BASE}/{urllib.parse.quote(identifier)}"
-            "?alt=media&supportsAllDrives=true"
-        )
-        return self._request(url).decode("utf-8")
+        encoded_id = urllib.parse.quote(identifier)
+        url = f"{self.DRIVE_API_BASE}/{encoded_id}?alt=media&supportsAllDrives=true"
+        try:
+            return self._request(url).decode("utf-8")
+        except RuntimeError as exc:
+            if "fileNotDownloadable" in str(exc):
+                export_url = f"{self.DRIVE_API_BASE}/{encoded_id}/export?mimeType=text%2Fplain"
+                return self._request(export_url).decode("utf-8")
+            raise
