@@ -19,6 +19,7 @@ from organista.gdrive_auth import (
     generate_pkce_pair,
     run_loopback_oauth_flow,
 )
+from organista.org_format import ViewportPrefsStore
 from organista.org_parser import OrgDocument, parse_org
 from organista.sources import (
     DriveRootFolder,
@@ -29,6 +30,7 @@ from organista.sources import (
     OrgSource,
     PickedOrgFilesStore,
 )
+from organista.viewport import OrgViewportView
 
 try:
     import dialogs  # type: ignore[import-not-found]
@@ -389,6 +391,7 @@ class OrganistaView(ui.View):
         self.nav_stack: list[tuple[str | None, str]] = []
         self.active_picker: DriveFolderPickerView | None = None
         self.showing_detail: bool = False
+        self.showing_org_viewport: bool = False
         self.show_all_files: bool = False
 
         self.auth_button = _make_toolbar_button("Google Sign-In", self._on_auth_tapped)
@@ -419,12 +422,21 @@ class OrganistaView(ui.View):
         self.detail_text.background_color = "#f8f9fa"
         self.add_subview(self.detail_text)
 
+        prefs_store = ViewportPrefsStore(config_dir=self.gdrive_source.auth_store.config_dir)
+        self.viewport = OrgViewportView(
+            prefs_store=prefs_store,
+            on_close=self._on_viewport_closed,
+            on_layout_change=self.layout,
+        )
+        self.viewport.hidden = True
+        self.add_subview(self.viewport)
+
         self.layout()
         self.reset_navigation_to_roots()
         self.refresh_files()
 
     def layout(self) -> None:
-        """Resize toolbar buttons, status label, file table, and detail pane."""
+        """Resize toolbar buttons, status label, file table, and detail/viewport panes."""
         width = max(self.width, 320)
         height = max(self.height, 400)
         pad = 12
@@ -449,15 +461,32 @@ class OrganistaView(ui.View):
 
         body_top = 76
         remaining = max(height - body_top, 160)
-        if not self.showing_detail:
-            self.table.frame = (0, body_top, width, remaining)
+        if self.showing_org_viewport:
             self.detail_text.hidden = True
-        else:
+            self.viewport.hidden = False
+            if self.viewport.is_expanded:
+                self.table.hidden = True
+                self.viewport.frame = (0, body_top, width, remaining)
+            else:
+                self.table.hidden = False
+                table_h = int(remaining * 0.30)
+                self.table.frame = (0, body_top, width, table_h)
+                detail_top = body_top + table_h + 4
+                self.viewport.frame = (0, detail_top, width, max(height - detail_top, 120))
+            self.viewport.layout()
+        elif self.showing_detail:
+            self.table.hidden = False
+            self.viewport.hidden = True
             self.detail_text.hidden = False
             table_h = int(remaining * 0.36)
             self.table.frame = (0, body_top, width, table_h)
             detail_top = body_top + table_h + 4
             self.detail_text.frame = (0, detail_top, width, max(height - detail_top, 80))
+        else:
+            self.table.hidden = False
+            self.viewport.hidden = True
+            self.detail_text.hidden = True
+            self.table.frame = (0, body_top, width, remaining)
 
         if self.active_picker is not None:
             self.active_picker.frame = self.bounds
@@ -479,9 +508,12 @@ class OrganistaView(ui.View):
             except Exception:
                 pass
 
-    def _show_entry(self, entry: OrgFileEntry) -> None:
-        self.showing_detail = True
+    def _on_viewport_closed(self) -> None:
+        self.showing_org_viewport = False
+        self.showing_detail = False
         self.layout()
+
+    def _show_entry(self, entry: OrgFileEntry) -> None:
         try:
             if entry.source == self.gdrive_source.name:
                 raw = self.gdrive_source.read_org_file(entry.identifier)
@@ -491,11 +523,19 @@ class OrganistaView(ui.View):
                 raw = self.picked_store.read_org_file(entry.identifier)
             doc = parse_org(raw)
             self.detail_text.text = format_document_summary(doc)
+            self.showing_detail = True
+            self.showing_org_viewport = True
+            self.viewport.load_document(doc, title=entry.name)
+            self.layout()
         except Exception as exc:
+            self.showing_org_viewport = False
+            self.showing_detail = True
             self.detail_text.text = f"Failed to read {entry.name}:\n{exc}"
+            self.layout()
 
     def refresh_files(self) -> None:
         """Reload current Google Drive directory and top-level picked files."""
+        self.showing_org_viewport = False
         picked_entries = self.picked_store.list_org_files()
         is_auth = self.gdrive_source.is_authenticated
         self.auth_button.title = "Google Account" if is_auth else "Google Sign-In"
@@ -619,6 +659,7 @@ class OrganistaView(ui.View):
     @ui.in_background
     def _on_roots_tapped(self, sender: object) -> None:
         if not self.gdrive_source.is_authenticated:
+            self.showing_org_viewport = False
             self.showing_detail = True
             self.layout()
             self.detail_text.text = (
@@ -652,6 +693,7 @@ class OrganistaView(ui.View):
     @ui.in_background
     def _on_pick_file_tapped(self, sender: object) -> None:
         if dialogs is None:
+            self.showing_org_viewport = False
             self.showing_detail = True
             self.layout()
             self.detail_text.text = "iOS Files picker requires Pythonista's `dialogs` module."
@@ -665,6 +707,7 @@ class OrganistaView(ui.View):
             self._show_entry(entry)
             self._notify(f"Imported {entry.name}")
         except Exception as exc:
+            self.showing_org_viewport = False
             self.showing_detail = True
             self.layout()
             self.detail_text.text = f"Failed to import file:\n{exc}"
@@ -720,6 +763,7 @@ class OrganistaView(ui.View):
     @ui.in_background
     def _on_auth_tapped(self, sender: object) -> None:
         if dialogs is None:
+            self.showing_org_viewport = False
             self.showing_detail = True
             self.layout()
             self.detail_text.text = "Google Sign-In dialog requires Pythonista's `dialogs` module."
@@ -780,6 +824,7 @@ class OrganistaView(ui.View):
                 self._run_in_app_oauth(cfg)
             elif choice == "Sign in with Google (In-App Safari)":
                 if existing_cfg is None:
+                    self.showing_org_viewport = False
                     self.showing_detail = True
                     self.layout()
                     self.detail_text.text = "Import credentials.json first."
@@ -787,6 +832,7 @@ class OrganistaView(ui.View):
                 self._run_in_app_oauth(existing_cfg)
             elif choice == "Sign in via External Safari (Paste Redirect URL)":
                 if existing_cfg is None:
+                    self.showing_org_viewport = False
                     self.showing_detail = True
                     self.layout()
                     self.detail_text.text = "Import credentials.json first."
@@ -809,6 +855,7 @@ class OrganistaView(ui.View):
                 self.reset_navigation_to_roots()
                 self.refresh_files()
         except Exception as exc:
+            self.showing_org_viewport = False
             self.showing_detail = True
             self.layout()
             self.status_label.text = "Google Drive: OAuth error"

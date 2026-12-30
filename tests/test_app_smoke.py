@@ -169,14 +169,17 @@ def test_view_directory_drill_down_and_parent_navigation(tmp_path: Path) -> None
         up_cell = view.tableview_cell_for_row(view.table, 0, 0)
         assert up_cell.text_label.text == "⬅️ .."
 
-        # Open tasks.org -> reveals split detail viewer
+        # Open tasks.org -> reveals formatted viewport (hiding plain detail_text)
         view.tableview_did_select(view.table, 0, 1)
-        assert view.detail_text.hidden is False
-        assert "# Org Tasks" in view.detail_text.text
-        assert "[TODO] Read folder" in view.detail_text.text
+        assert view.viewport.hidden is False
+        assert view.detail_text.hidden is True
+        assert "Org Tasks" in view.viewport.webview.html
+        assert "TODO" in view.viewport.webview.html
+        assert "Read folder" in view.viewport.webview.html
 
-        # Navigate back to My Drive -> hides detail pane again
+        # Navigate back to My Drive -> hides viewport and detail pane again
         view.tableview_did_select(view.table, 0, 0)
+        assert view.viewport.hidden is True
         assert view.detail_text.hidden is True
         assert [e.name for e in view.entries] == ["index.org", "org"]
 
@@ -258,6 +261,7 @@ def test_view_shows_hidden_non_org_hint_when_folder_has_only_other_files(tmp_pat
         )
         assert view.showing_detail is True
         assert view.detail_text.hidden is False
+        assert view.viewport.hidden is True
         assert "2 non-.org hidden" in view.status_label.text
         assert "Show All File Types" in view.detail_text.text
 
@@ -266,3 +270,99 @@ def test_view_shows_hidden_non_org_hint_when_folder_has_only_other_files(tmp_pat
         view.refresh_files()
         assert [e.name for e in view.entries] == ["draft.md", "readme.txt"]
         assert view.detail_text.hidden is True
+
+
+def test_viewport_word_wrap_search_filter_and_external_links(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("ORGANISTA_GDRIVE_TOKEN", raising=False)
+    src = tmp_path / "notes.org"
+    src.write_text(
+        "#+TITLE: Study Notes\n"
+        "* TODO First item :work:\n"
+        "  Review alpha and [[https://example.com][Example]].\n"
+        "* DONE Second item :home:\n"
+        "  Another alpha mention.\n",
+        encoding="utf-8",
+    )
+
+    auth_store = GoogleAuthStore(config_dir=tmp_path / "auth", use_keychain=False)
+    picked_store = PickedOrgFilesStore(cache_dir=tmp_path / "picked")
+    picked_store.import_file(src)
+
+    view = OrganistaView(
+        gdrive_source=GoogleDriveSource(auth_store=auth_store),
+        picked_store=picked_store,
+    )
+    view.tableview_did_select(view.table, 0, 0)
+    vp = view.viewport
+    assert vp.hidden is False
+    assert view.table.hidden is False
+    assert '<body class="wrap-on">' in vp.webview.html
+
+    # Toggle word wrap and confirm persistence in a fresh view
+    vp._on_wrap_tapped(None)
+    assert vp.word_wrap is False
+    assert vp.wrap_button.title == "Wrap: OFF"
+    assert '<body class="wrap-off">' in vp.webview.html
+
+    view2 = OrganistaView(
+        gdrive_source=GoogleDriveSource(auth_store=auth_store),
+        picked_store=picked_store,
+    )
+    assert view2.viewport.word_wrap is False
+
+    # Open search bar -> auto-expands viewport (hides file table)
+    vp._on_search_tapped(None)
+    assert vp.search_visible is True
+    assert view.table.hidden is True
+    assert vp.search_field.hidden is False
+
+    # Type live query and step prev/next
+    vp.search_field.text = "alpha"
+    vp.textfield_did_change(vp.search_field)
+    assert vp.match_count == 2
+    assert vp.match_label.text == "1/2"
+    assert 'id="org-hit-0" class="org-hit org-hit-active"' in vp.webview.html
+
+    vp._on_next_tapped(None)
+    assert vp.match_label.text == "2/2"
+    assert 'id="org-hit-1" class="org-hit org-hit-active"' in vp.webview.html
+
+    vp._on_prev_tapped(None)
+    assert vp.match_label.text == "1/2"
+
+    # Filter mode with Orgzly query
+    vp.search_field.text = "i.todo"
+    vp.textfield_did_change(vp.search_field)
+    vp._on_filter_tapped(None)
+    assert vp.filter_headings is True
+    assert vp.filter_button.title == "All"
+    assert "First item" in vp.webview.html
+    assert "Second item" not in vp.webview.html
+
+    # Fold / unfold button
+    vp._on_fold_tapped(None)
+    assert vp.fold_all is True
+    assert vp.fold_button.title == "Unfold"
+
+    # Closing search restores split view and clears hidden filter
+    vp._on_search_tapped(None)
+    assert vp.search_visible is False
+    assert view.table.hidden is False
+    assert vp.search_query == ""
+    assert vp.filter_headings is False
+    assert "Second item" in vp.webview.html
+
+    # External link opens in browser; internal/about URL stays in WebView
+    with patch("organista.viewport.webbrowser.open") as mock_open:
+        assert vp.webview_should_start_load(vp.webview, "https://example.com") is False
+        mock_open.assert_called_once_with("https://example.com")
+        assert vp.webview_should_start_load(vp.webview, "about:blank") is True
+
+    # Close viewport button returns to file list
+    vp._on_close_tapped(None)
+    assert vp.hidden is True
+    assert view.detail_text.hidden is True
+    assert view.table.hidden is False

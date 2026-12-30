@@ -13,12 +13,15 @@ organista/
 │   ├── __init__.py
 │   ├── gdrive_auth.py       # OAuth 2.0 PKCE loopback flow, token refresh, keychain/file store
 │   ├── org_parser.py        # Pure-Python Org-mode parser (headings, TODOs, tags, metadata)
+│   ├── org_format.py        # HTML formatter, Orgzly-style search engine, viewport prefs
+│   ├── viewport.py          # WebView-backed Org reader with search bar & word-wrap toggle
 │   ├── sources.py           # Google Drive REST API v3, picked Files cache, and iCloud source
 │   └── app.py               # Pythonista iOS UI (Google Sign-In, Pick .org File, viewer)
 └── tests/
     ├── stubs/ui.py          # Lightweight Pythonista `ui` stub for remote testing
     ├── test_gdrive_auth.py
     ├── test_org_parser.py
+    ├── test_org_format.py
     ├── test_sources.py
     └── test_app_smoke.py
 ```
@@ -59,6 +62,13 @@ Once signed in to Google Drive:
 - Tap **+ Add This Folder** to pin one or more root directories, or **Use Only This** to open directly inside a single folder.
 - Tap **Done** to save; selections persist in `~/.organista/drive_roots.json`. Use **Clear all (Use My Drive)** inside the picker to reset to `My Drive`.
 - Tap any folder row (`📁 name/`) to browse its subdirectories and `.org` files, and tap **`⬅️ ..`** to move back up.
+
+### Org-Mode Viewport, Search & Word Wrap
+
+Opening a `.org` file loads it into a formatted `ui.WebView` viewport inspired by Orgzly, Organice, and MobileOrg:
+- **Formatting:** collapsible outline levels, color-coded TODO/DONE/CANCELED badges, priorities (`[#A]`–`[#C]`), tags, `SCHEDULED`/`DEADLINE` (with overdue highlights)/`CLOSED` chips, folded `:PROPERTIES:`/`:LOGBOOK:` drawers, Org tables, checklists (`[ ]`/`[X]`/`[-]`), source/quote blocks, links, timestamps, statistics cookies, and boundary-aware inline markup (`*bold*`, `/italic/`, `_underline_`, `+strike+`, `~code~`, `=verbatim=`).
+- **Search (`🔍 Search`):** live full-text match highlighting with **`▲`/`▼`** prev/next navigation, plus Orgzly-style structured queries (`i.todo`, `.it.done`, `t.work` with inheritance, `tn.work`, `p.a`, `s.today`, `d.overdue`, `OR`, quoted phrases, and `-`/`.` negation). Tap **`Filter`/`All`** to switch between the full outline and matched headings with ancestor breadcrumbs.
+- **Controls:** **`Wrap: ON`/`Wrap: OFF`** toggles soft word wrap vs horizontal scrolling (persisted in `~/.organista/viewport_prefs.json`), **`Fold`/`Unfold`** collapses or expands all headings, and **`⤢ Full`/`⤡ Split`** toggles full-height reading mode.
 
 > **Security note:** `credentials.json`, `gdrive_credentials.json`, `client_secret*.json`, and `.organista/` are listed in `.gitignore` so secrets are never accidentally committed.
 

@@ -66,12 +66,62 @@ class SegmentedControl(View):
         self.action = action
 
 
+AUTOCAPITALIZE_NONE = 0
+ALIGN_LEFT = 0
+ALIGN_CENTER = 1
+ALIGN_RIGHT = 2
+
+
 class Label(View):
     def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)
         self.text = ""
         self.font = None
         self.text_color = None
+        self.alignment: int = ALIGN_LEFT
+
+
+class TextField(View):
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.text = ""
+        self.placeholder = ""
+        self.action = None
+        self.delegate = None
+        self.clear_button_mode = "never"
+        self.autocapitalization_type = AUTOCAPITALIZE_NONE
+        self.autocorrection_type: bool | None = None
+        self.font = None
+        self.text_color = None
+        self.border_width = 0
+        self.border_color = None
+        self.corner_radius = 0
+        self.editing_ended = False
+
+    def end_editing(self) -> None:
+        self.editing_ended = True
+
+
+class WebView(View):
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.html = ""
+        self.url = ""
+        self.delegate = None
+        self.scales_page_to_fit = False
+        self.js_log: list[str] = []
+
+    def load_html(self, html: str) -> None:
+        self.html = html
+
+    def load_url(self, url: str) -> None:
+        self.url = url
+
+    def eval_js(self, js: str) -> str:
+        self.js_log.append(js)
+        return ""
+
+    evaluate_javascript = eval_js
 
 
 class TableViewCell:
