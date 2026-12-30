@@ -219,12 +219,13 @@ class OrgViewportView(ui.View):
             filter_headings=self.filter_headings,
             fold_all=self.fold_all,
         )
+        safe_html = result.html.replace("\x00", "")
         self.last_result = result
-        self.last_html = result.html
+        self.last_html = safe_html
         self.match_count = result.match_count
         self.active_match_index = result.active_match_index
         self._update_match_label(result)
-        self.webview.load_html(result.html)
+        self.webview.load_html(safe_html)
         return result
 
     def load_document(self, doc: OrgDocument, title: str = "") -> OrgSearchResult | None:

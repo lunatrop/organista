@@ -174,7 +174,7 @@ class ICloudDriveSource:
 
     def read_org_file(self, identifier: str) -> str:
         path = Path(identifier)
-        return path.read_text(encoding="utf-8")
+        return path.read_text(encoding="utf-8", errors="replace").replace("\x00", "")
 
 
 class PickedOrgFilesStore:
@@ -228,7 +228,7 @@ class PickedOrgFilesStore:
         ]
 
     def read_org_file(self, identifier: str) -> str:
-        return Path(identifier).read_text(encoding="utf-8")
+        return Path(identifier).read_text(encoding="utf-8", errors="replace").replace("\x00", "")
 
 
 class GoogleDriveSource:
@@ -509,9 +509,9 @@ class GoogleDriveSource:
         encoded_id = urllib.parse.quote(identifier)
         url = f"{self.DRIVE_API_BASE}/{encoded_id}?alt=media&supportsAllDrives=true"
         try:
-            return self._request(url).decode("utf-8")
+            return self._request(url).decode("utf-8", errors="replace").replace("\x00", "")
         except RuntimeError as exc:
             if "fileNotDownloadable" in str(exc):
                 export_url = f"{self.DRIVE_API_BASE}/{encoded_id}/export?mimeType=text%2Fplain"
-                return self._request(export_url).decode("utf-8")
+                return self._request(export_url).decode("utf-8", errors="replace").replace("\x00", "")
             raise

@@ -359,3 +359,23 @@ def test_attr_latex_lists_hr_preamble_orphan_and_search() -> None:
     assert res_opt.match_count == 1
     assert '<mark id="org-hit-0"' in res_opt.html
 
+
+def test_no_embedded_null_characters_in_rendered_html() -> None:
+    org = (
+        "* Null\x00Safety\n"
+        r"Inline math $x + y = 0$ and $\alpha$." "\n"
+        "Code with link ~see [[https://example.com][here]]~ and =verbatim [[https://a.com][b]]=.\n"
+        "#+BEGIN_SRC python\n"
+        "x = 'a\x00b'\n"
+        "#+END_SRC\n"
+    )
+    doc = parse_org(org)
+    for query in ("", "0", "org", "math", "orgmath", "alpha", "example"):
+        res = render_org_html(doc, filename="bad\x00name.org", search_query=query)
+        assert "\x00" not in res.html
+        assert "\ue000" not in res.html
+        assert "\ue001" not in res.html
+        assert "\ue002" not in res.html
+        assert "\ue003" not in res.html
+
+

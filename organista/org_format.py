@@ -398,6 +398,13 @@ def _highlight_html_fragment(fragment: str, pattern: re.Pattern[str] | None) -> 
     return "".join(result)
 
 
+_PUA_DIGITS = str.maketrans("0123456789", "\ue010\ue011\ue012\ue013\ue014\ue015\ue016\ue017\ue018\ue019")
+
+
+def _encode_sentinel(kind: str, idx: int) -> str:
+    return f"\ue000{kind}{str(idx).translate(_PUA_DIGITS)}\ue001"
+
+
 def _format_inline(
     text: str,
     highlight_re: re.Pattern[str] | None = None,
@@ -411,12 +418,12 @@ def _format_inline(
     def _stash(markup: str) -> str:
         idx = len(tokens)
         tokens.append(markup)
-        return f"\x00ORGTOK{idx}\x00"
+        return _encode_sentinel("\ue002", idx)
 
     def _stash_math(markup: str) -> str:
         idx = len(math_tokens)
         math_tokens.append(markup)
-        return f"\x00ORGMATH{idx}\x00"
+        return _encode_sentinel("\ue003", idx)
 
     def _replace_bracket_link(match: re.Match[str]) -> str:
         target = match.group(1).strip()
@@ -513,14 +520,14 @@ def _format_inline(
     escaped = _UNDERLINE_RE.sub(r"<u>\1</u>", escaped)
     escaped = _STRIKE_RE.sub(r"<del>\1</del>", escaped)
 
-    for idx, markup in enumerate(tokens):
-        escaped = escaped.replace(f"\x00ORGTOK{idx}\x00", markup)
+    for idx in range(len(tokens) - 1, -1, -1):
+        escaped = escaped.replace(_encode_sentinel("\ue002", idx), tokens[idx])
 
     highlighted = _highlight_html_fragment(escaped, highlight_re)
 
     # Restore MathML / math spans after text-node highlighting so <mark> never enters <math>.
-    for idx, markup in enumerate(math_tokens):
-        highlighted = highlighted.replace(f"\x00ORGMATH{idx}\x00", markup)
+    for idx in range(len(math_tokens) - 1, -1, -1):
+        highlighted = highlighted.replace(_encode_sentinel("\ue003", idx), math_tokens[idx])
 
     return highlighted
 
@@ -2598,7 +2605,7 @@ def render_org_html(
         f'<body class="{wrap_cls}"><div id="org-root">{content_html}</div>'
         f"<script>{_SCROLL_JS}</script>"
         "</body></html>"
-    )
+    ).replace("\x00", "")
 
     return OrgSearchResult(
         html=full_html,
