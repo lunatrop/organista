@@ -2475,8 +2475,12 @@ def render_org_html(
     # Header block (#+TITLE / metadata / filetags)
     header_parts: list[str] = []
     title_text = doc.title or filename
-    if title_text:
-        header_parts.append(f'<h1 class="org-doc-title">{_highlight_text_node(title_text, highlight_re)}</h1>')
+    if doc.title:
+        header_parts.append(
+            f'<h1 class="org-doc-title">{_format_inline(doc.title, highlight_re, latex_mode=latex_mode)}</h1>'
+        )
+    elif filename:
+        header_parts.append(f'<h1 class="org-doc-title">{_highlight_text_node(filename, highlight_re)}</h1>')
     meta_chips: list[str] = []
     for key in ("AUTHOR", "DATE", "EMAIL", "DESCRIPTION"):
         val = doc.metadata.get(key)

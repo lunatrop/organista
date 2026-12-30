@@ -379,3 +379,29 @@ def test_no_embedded_null_characters_in_rendered_html() -> None:
         assert "\ue003" not in res.html
 
 
+def test_org_pretty_entities_comprehensive() -> None:
+    org = (
+        "#+TITLE: \\alpha{}Notes \\mdash \\LaTeX\n"
+        "* \\rarr Heading with \\checkmark\n"
+        "Arrows: \\rarr \\larr \\harr \\rArr \\lArr \\hArr \\crarr\n"
+        "Quotes & dashes: \\ldquo{}Hello\\rdquo \\lsquo{}world\\rsquo \\mdash \\ndash \\hellip \\laquo\\raquo\n"
+        "Symbols: \\bull \\middot \\checkmark \\cross \\spades \\hearts \\clubs \\diams \\S \\P \\dag \\ddag\n"
+        "Fractions & sups: \\frac12 \\frac14 \\frac34 \\sup1 \\sup2 \\sup3 \\there4 \\deg\n"
+        "Accents: \\eacute \\uuml \\ntilde \\ccedil \\szlig \\AA \\O \\AE \\OE\n"
+        "Terminated: \\alpha{}bar and \\copy{}2026\n"
+    )
+    html = render_org_html(parse_org(org)).html
+    assert "αNotes — LaTeX" in html or ('<span class="org-entity">α</span>Notes' in html)
+    for expected in (
+        "→", "←", "↔", "⇒", "⇐", "⇔", "↵",
+        "“", "”", "‘", "’", "—", "–", "…", "«", "»",
+        "•", "·", "✓", "✗", "♠", "♥", "♣", "♦", "§", "¶", "†", "‡",
+        "½", "¼", "¾", "¹", "²", "³", "∴", "°",
+        "é", "ü", "ñ", "ç", "ß", "Å", "Ø", "Æ", "Œ", "©",
+    ):
+        assert expected in html
+    assert '<span class="org-entity">α</span>bar' in html
+    assert '<span class="org-entity">©</span>2026' in html
+
+
+
